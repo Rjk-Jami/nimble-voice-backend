@@ -114,6 +114,25 @@ func toUserSummaryDTO(u domain.User) contracts.UserSummaryDTO {
 	})
 }
 
+// NewUserSummaryLookup returns a DB-backed lookup function for resolving full UserSummaryDTOs
+// (real name, avatar, location, languages, CEFR portfolio) during Socket.IO room joins.
+func NewUserSummaryLookup(db *gorm.DB) func(userID string) *contracts.UserSummaryDTO {
+	if db == nil {
+		return nil
+	}
+	return func(userID string) *contracts.UserSummaryDTO {
+		if userID == "" {
+			return nil
+		}
+		var u domain.User
+		if err := db.Where("id = ?", userID).First(&u).Error; err != nil {
+			return nil
+		}
+		summary := toUserSummaryDTO(u)
+		return &summary
+	}
+}
+
 func toRoomSummaryDTO(room *domain.Room) contracts.RoomSummaryDTO {
 	return contracts.NewRoomSummaryDTO(contracts.RoomSummaryDTO{
 		ID:                 room.ID,
@@ -238,6 +257,7 @@ func (s *RoomService) CreateRoom(hostID string, dto *CreateRoomDto) httpx.APIRes
 		HasNativeSpeaker:   false,
 		IsLive:             true,
 		HostID:             hostID,
+		CurrentHostID:      hostID,
 		RoomKey:            dto.RoomKey,
 		StartedAt:          time.Now().UTC(),
 	}
@@ -518,12 +538,17 @@ func (s *RoomService) JoinRoom(roomID, userID string, dto *JoinRoomDto) httpx.AP
 			return errRoomFull
 		}
 
+		isOriginalHost := room.HostID == userID
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			role := "listener"
+			if isOriginalHost {
+				role = "host"
+			}
 			newParticipant := domain.RoomParticipant{
 				RoomID:     roomID,
 				UserID:     userID,
-				Role:       "listener",
-				IsHost:     room.HostID == userID,
+				Role:       role,
+				IsHost:     isOriginalHost,
 				IsMuted:    true,
 				IsDeafened: false,
 				HandRaised: false,
@@ -533,9 +558,14 @@ func (s *RoomService) JoinRoom(roomID, userID string, dto *JoinRoomDto) httpx.AP
 				return err
 			}
 		} else if err == nil {
+			role := existing.Role
+			if isOriginalHost {
+				role = "host"
+			}
 			if err := tx.Model(&existing).Updates(map[string]interface{}{
 				"left_at":     nil,
-				"is_host":     room.HostID == userID,
+				"role":        role,
+				"is_host":     isOriginalHost,
 				"is_muted":    true,
 				"is_deafened": false,
 				"hand_raised": false,
@@ -547,15 +577,23 @@ func (s *RoomService) JoinRoom(roomID, userID string, dto *JoinRoomDto) httpx.AP
 			return err
 		}
 
+		// Original host reclaim: demote acting host and restore current_host_id to original hostId
+		roomUpdates := map[string]interface{}{
+			"version":        room.Version + 1,
+			"current_slots":  int(currentCount) + 1,
+			"has_free_seats": (int(currentCount)+1) < room.MaxSlots && !room.IsLocked,
+		}
+		if isOriginalHost {
+			if err := tx.Model(&domain.RoomParticipant{}).
+				Where("room_id = ? AND user_id != ? AND is_host = ?", roomID, userID, true).
+				Update("is_host", false).Error; err != nil {
+				return err
+			}
+			roomUpdates["current_host_id"] = userID
+		}
+
 		joined = true
-		newSlots := int(currentCount) + 1
-		hasFreeSeats := newSlots < room.MaxSlots && !room.IsLocked
-		nextVer := room.Version + 1
-		return tx.Model(&room).Updates(map[string]interface{}{
-			"version":        nextVer,
-			"current_slots":  newSlots,
-			"has_free_seats": hasFreeSeats,
-		}).Error
+		return tx.Model(&room).Updates(roomUpdates).Error
 	})
 
 	if err != nil {
@@ -606,7 +644,30 @@ func (s *RoomService) leaveParticipantTx(tx *gorm.DB, roomID, userID, reason, re
 	if err := tx.Where("room_id = ? AND user_id = ? AND left_at IS NULL", roomID, userID).
 		First(&participant).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return res, nil // Idempotent: already left
+			// Idempotent leave: if no active participants remain and room is still live, end it and broadcast deletion.
+			var remaining int64
+			if countErr := tx.Model(&domain.RoomParticipant{}).
+				Where("room_id = ? AND left_at IS NULL", roomID).
+				Count(&remaining).Error; countErr == nil && remaining == 0 && room.Status != "ENDED" {
+				nextVer := room.Version + 1
+				if updErr := tx.Model(&room).Updates(map[string]interface{}{
+					"version":        nextVer,
+					"current_slots":  0,
+					"has_free_seats": false,
+					"status":         "ENDED",
+					"is_live":        false,
+				}).Error; updErr == nil {
+					res = contracts.LeaveRoomResult{
+						WasMember:      true,
+						RoomEnded:      true,
+						RemainingSlots: 0,
+						MaxSlots:       room.MaxSlots,
+						IsLocked:       room.IsLocked,
+						Version:        nextVer,
+					}
+				}
+			}
+			return res, nil
 		}
 		return res, err
 	}
@@ -643,12 +704,13 @@ func (s *RoomService) leaveParticipantTx(tx *gorm.DB, roomID, userID, reason, re
 		updates["is_live"] = false
 		updates["has_free_seats"] = false
 		res.RoomEnded = true
-	} else if room.HostID == userID {
+	} else if participant.IsHost || room.CurrentHostID == userID || (room.CurrentHostID == "" && room.HostID == userID) {
 		var nextHost domain.RoomParticipant
 		if err := tx.Where("room_id = ? AND left_at IS NULL", roomID).
 			Order("joined_at ASC, id ASC").
 			First(&nextHost).Error; err == nil {
-			updates["host_id"] = nextHost.UserID
+			// Keep room.HostID reserved as the original host; only promote acting host via current_host_id.
+			updates["current_host_id"] = nextHost.UserID
 			if err := tx.Model(&participant).Update("is_host", false).Error; err != nil {
 				return res, err
 			}

@@ -20,6 +20,7 @@ const (
 	EventWebRTCIceCandidate         = "webrtc.ice_candidate"
 	EventScreenShareStarted         = "screen_share.started"
 	EventScreenShareStopped         = "screen_share.stopped"
+	EventScreenSharePolicyUpdated   = "screen_share.policy_updated"
 	EventChatMessageCreated         = "chat.message_created"
 	EventChatReactionUpdated        = "chat.reaction_updated"
 	EventModerationParticipantKicked = "moderation.participant_kicked"
@@ -43,6 +44,7 @@ const (
 	CmdVoiceSpeaking            = "voice.speaking"
 	CmdScreenShareStart         = "screen_share.start"
 	CmdScreenShareStop          = "screen_share.stop"
+	CmdScreenSharePolicy        = "screen_share.policy"
 	CmdChatReact                = "chat.react"
 	CmdModerationMuteParticipant = "moderation.mute_participant"
 	CmdModerationKickParticipant = "moderation.kick_participant"
@@ -69,6 +71,7 @@ var canonicalServerEvents = []string{
 	EventWebRTCIceCandidate,
 	EventScreenShareStarted,
 	EventScreenShareStopped,
+	EventScreenSharePolicyUpdated,
 	EventChatMessageCreated,
 	EventChatReactionUpdated,
 	EventModerationParticipantKicked,

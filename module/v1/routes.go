@@ -20,19 +20,23 @@ func RegisterV1Routes(router *gin.RouterGroup, cfg *config.Config, db *gorm.DB, 
 	// Auth: /auth/guest, /auth/session, /auth/profile, /auth/register, /auth/login
 	auth.AuthModule(router.Group("/auth"), db)
 
+	// Broadcaster for realtime lobby/room/chat events (avoid typed-nil contracts.RoomBroadcaster trap)
+	var broadcasters []contracts.RoomBroadcaster
+	var roomBroadcaster contracts.RoomBroadcaster
+	if len(sockServer) > 0 && sockServer[0] != nil {
+		broadcasters = []contracts.RoomBroadcaster{sockServer[0]}
+		roomBroadcaster = sockServer[0]
+	}
+
 	// Rooms: /rooms (CRUD, join, leave)
 	defaultMax := 6
 	if cfg != nil && cfg.RoomDefaultMaxParticipants >= 2 && cfg.RoomDefaultMaxParticipants <= 20 {
 		defaultMax = cfg.RoomDefaultMaxParticipants
 	}
-	room.RoomModule(router.Group("/rooms"), db, defaultMax)
-	room.RoomModule(router.Group("/room"), db, defaultMax) // Singular alias
+	room.RoomModuleWithBroadcaster(router.Group("/rooms"), db, defaultMax, roomBroadcaster)
+	room.RoomModuleWithBroadcaster(router.Group("/room"), db, defaultMax, roomBroadcaster) // Singular alias
 
-	// Chat backchannel: /rooms/:roomId/messages (avoid typed-nil contracts.RoomBroadcaster trap)
-	var broadcasters []contracts.RoomBroadcaster
-	if len(sockServer) > 0 && sockServer[0] != nil {
-		broadcasters = []contracts.RoomBroadcaster{sockServer[0]}
-	}
+	// Chat backchannel: /rooms/:roomId/messages
 	chat.ChatModule(router.Group("/rooms"), db, broadcasters...)
 	chat.ChatModule(router.Group("/room"), db, broadcasters...)
 

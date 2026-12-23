@@ -48,8 +48,9 @@ type SocketServer struct {
 	userSocketMu   sync.RWMutex
 	socketRoom     map[string]map[string]bool          // RoomID -> Set of SocketIDs
 	peerStates     map[string]map[string]*peerRoomState // RoomID -> SocketID -> state
-	roomVersions   map[string]int64                    // RoomID -> monotonic version
-	lockedRooms    map[string]bool                     // RoomID -> lock state
+	roomVersions        map[string]int64                    // RoomID -> monotonic version
+	lockedRooms         map[string]bool                     // RoomID -> lock state
+	screenShareDisabled map[string]bool                     // RoomID -> true when non-host screen share is disallowed
 	presenceSeq    atomic.Int64
 	connsMu        sync.RWMutex
 	conns          map[string]gsocketio.Conn // SocketID -> Conn
@@ -59,6 +60,8 @@ type SocketServer struct {
 	roomAuthorizer contracts.RoomAuthorizer
 	lifecycleMu    sync.RWMutex
 	lifecycleStore contracts.RoomLifecycleStore
+	userLookupMu   sync.RWMutex
+	userLookup     func(userID string) *contracts.UserSummaryDTO
 }
 
 var _ contracts.RoomBroadcaster = (*SocketServer)(nil)
@@ -87,8 +90,9 @@ func NewSocketServerWithOrigins(allowedOrigins []string, customOpts ...*gsocketi
 		presenceStore: NewMemoryPresenceStore(),
 		socketRoom:    make(map[string]map[string]bool),
 		peerStates:    make(map[string]map[string]*peerRoomState),
-		roomVersions:  make(map[string]int64),
-		lockedRooms:   make(map[string]bool),
+		roomVersions:        make(map[string]int64),
+		lockedRooms:         make(map[string]bool),
+		screenShareDisabled: make(map[string]bool),
 		conns:         make(map[string]gsocketio.Conn),
 	}
 	s.SetAllowedOrigins(allowedOrigins)
@@ -116,6 +120,39 @@ func (s *SocketServer) SetRoomLifecycleStore(store contracts.RoomLifecycleStore)
 	s.lifecycleMu.Lock()
 	s.lifecycleStore = store
 	s.lifecycleMu.Unlock()
+}
+
+// SetUserLookup configures an optional DB-backed UserSummaryDTO resolver so room snapshots
+// and join events include real display names, avatars, locations, and languages for guests.
+func (s *SocketServer) SetUserLookup(fn func(userID string) *contracts.UserSummaryDTO) {
+	s.userLookupMu.Lock()
+	s.userLookup = fn
+	s.userLookupMu.Unlock()
+}
+
+func (s *SocketServer) lookupUserSummary(userID, email string) contracts.UserSummaryDTO {
+	s.userLookupMu.RLock()
+	fn := s.userLookup
+	s.userLookupMu.RUnlock()
+	if fn != nil {
+		if summary := fn(userID); summary != nil && summary.ID != "" {
+			return *summary
+		}
+	}
+	return buildUserSummaryDTO(userID, email)
+}
+
+func (s *SocketServer) buildParticipantDTOWithLookup(socketID string, ps *peerRoomState) contracts.ParticipantDTO {
+	return contracts.NewParticipantDTO(contracts.ParticipantDTO{
+		UserSummaryDTO:  s.lookupUserSummary(ps.UserID, ps.Email),
+		IsHost:          ps.IsHost,
+		IsSpeaking:      ps.IsSpeaking,
+		IsMuted:         ps.IsMuted,
+		IsDeafened:      ps.IsDeafened,
+		HandRaised:      ps.HandRaised,
+		IsScreenSharing: ps.IsScreenSharing,
+		SocketID:        socketID,
+	})
 }
 
 func (s *SocketServer) getRoomLifecycleStore() contracts.RoomLifecycleStore {
@@ -738,6 +775,16 @@ func (s *SocketServer) registerHandlers() {
 			}
 		}
 
+		var reclaimedFromHostID string
+		if isHost && s.peerStates[roomID] != nil {
+			for _, existingPS := range s.peerStates[roomID] {
+				if existingPS != nil && existingPS.UserID != authCtx.UserID && existingPS.IsHost {
+					reclaimedFromHostID = existingPS.UserID
+					existingPS.IsHost = false
+				}
+			}
+		}
+
 		ps := &peerRoomState{
 			UserID:     authCtx.UserID,
 			Email:      authCtx.Email,
@@ -771,7 +818,7 @@ func (s *SocketServer) registerHandlers() {
 			peers = append(peers, contracts.PeerSnapshotDTO{
 				SocketID:    peerSID,
 				UserID:      peerState.UserID,
-				Participant: buildParticipantDTO(peerSID, peerState),
+				Participant: s.buildParticipantDTOWithLookup(peerSID, peerState),
 				VoiceState: contracts.VoiceStateDTO{
 					IsMuted:         peerState.IsMuted,
 					IsDeafened:      peerState.IsDeafened,
@@ -780,7 +827,7 @@ func (s *SocketServer) registerHandlers() {
 				},
 			})
 		}
-		selfDTO = buildParticipantDTO(c.ID(), ps)
+		selfDTO = s.buildParticipantDTOWithLookup(c.ID(), ps)
 		snapshot = contracts.NewRoomSnapshotDTO(roomID, nil, peers, isLocked)
 		s.userSocketMu.Unlock()
 
@@ -804,6 +851,9 @@ func (s *SocketServer) registerHandlers() {
 			Participant: selfDTO,
 			JoinedAt:    now,
 		})
+		if reclaimedFromHostID != "" {
+			s.applyHostChanged(roomID, reclaimedFromHostID, authCtx.UserID, joinVersion)
+		}
 
 		if memberCount == 1 {
 			s.BroadcastLobbyEvent(contracts.EventLobbyRoomCreated, roomID, createdVer, contracts.NewRoomSummaryDTO(contracts.RoomSummaryDTO{
@@ -815,7 +865,7 @@ func (s *SocketServer) registerHandlers() {
 				IsLive:       true,
 				IsLocked:     isLocked,
 				Version:      createdVer,
-				Host:         buildUserSummaryDTO(authCtx.UserID, authCtx.Email),
+				Host:         s.lookupUserSummary(authCtx.UserID, authCtx.Email),
 			}))
 		}
 		s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, lobbyUpdateVer, contracts.RoomLobbyUpdateDTO{
@@ -874,6 +924,7 @@ func (s *SocketServer) registerHandlers() {
 			delete(s.socketRoom, roomID)
 			delete(s.peerStates, roomID)
 			delete(s.lockedRooms, roomID)
+			delete(s.screenShareDisabled, roomID)
 		}
 		s.userSocketMu.Unlock()
 
@@ -1206,12 +1257,13 @@ func (s *SocketServer) registerHandlers() {
 		}
 	})
 
-	// 8. Screen Share Commands
+	// 8. Screen Share Commands (multi-user concurrent screen share, host policy & host force-stop)
 	handleScreenShare := func(sharing bool) func(c gsocketio.Conn, args []json.RawMessage) {
 		return func(c gsocketio.Conn, args []json.RawMessage) {
 			var req struct {
-				RequestID string `json:"requestId"`
-				RoomID    string `json:"roomId"`
+				RequestID    string `json:"requestId"`
+				RoomID       string `json:"roomId"`
+				TargetUserID string `json:"targetUserId"`
 			}
 			if err := decodeCommandPayload(args, &req); err != nil {
 				s.emitAckError(c, req.RequestID, contracts.ErrCodeValidation, "invalid screen_share payload")
@@ -1228,6 +1280,9 @@ func (s *SocketServer) registerHandlers() {
 				return
 			}
 
+			targetUserID := strings.TrimSpace(req.TargetUserID)
+			isForceStopOther := !sharing && targetUserID != "" && targetUserID != authCtx.UserID
+
 			s.userSocketMu.Lock()
 			isMember := s.socketRoom[roomID] != nil && s.socketRoom[roomID][c.ID()]
 			if !isMember {
@@ -1235,8 +1290,42 @@ func (s *SocketServer) registerHandlers() {
 				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "not a member of this room")
 				return
 			}
-			if s.peerStates[roomID] != nil && s.peerStates[roomID][c.ID()] != nil {
-				s.peerStates[roomID][c.ID()].IsScreenSharing = sharing
+			callerPS := s.peerStates[roomID][c.ID()]
+			callerIsHost := callerPS != nil && callerPS.IsHost
+
+			if sharing && s.screenShareDisabled[roomID] && !callerIsHost {
+				s.userSocketMu.Unlock()
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "screen sharing is disabled by the host")
+				return
+			}
+
+			if isForceStopOther {
+				if !callerIsHost {
+					s.userSocketMu.Unlock()
+					s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "only the host can stop another user's screen share")
+					return
+				}
+				targetSID := ""
+				for sid, ps := range s.peerStates[roomID] {
+					if ps != nil && ps.UserID == targetUserID {
+						ps.IsScreenSharing = false
+						targetSID = sid
+					}
+				}
+				s.userSocketMu.Unlock()
+				dto := contracts.ScreenShareDTO{
+					RoomID:    roomID,
+					UserID:    targetUserID,
+					SocketID:  targetSID,
+					IsSharing: false,
+				}
+				s.BroadcastRoomEvent(roomID, contracts.EventScreenShareStopped, 0, dto)
+				s.emitAckOK(c, req.RequestID, dto)
+				return
+			}
+
+			if callerPS != nil {
+				callerPS.IsScreenSharing = sharing
 			}
 			s.userSocketMu.Unlock()
 
@@ -1256,6 +1345,61 @@ func (s *SocketServer) registerHandlers() {
 	}
 	s.Server.OnEvent("/", contracts.CmdScreenShareStart, handleScreenShare(true))
 	s.Server.OnEvent("/", contracts.CmdScreenShareStop, handleScreenShare(false))
+
+	s.Server.OnEvent("/", contracts.CmdScreenSharePolicy, func(c gsocketio.Conn, args []json.RawMessage) {
+		var req struct {
+			RequestID string `json:"requestId"`
+			RoomID    string `json:"roomId"`
+			Allowed   bool   `json:"allowed"`
+		}
+		if err := decodeCommandPayload(args, &req); err != nil {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeValidation, "invalid screen_share.policy payload")
+			return
+		}
+		if _, ok := s.requireAuth(c); !ok {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeUnauthorized, "unauthorized")
+			return
+		}
+		roomID := strings.TrimSpace(req.RoomID)
+		if roomID == "" {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeValidation, "roomId is required")
+			return
+		}
+
+		var stoppedShares []contracts.ScreenShareDTO
+		s.userSocketMu.Lock()
+		callerPS := s.peerStates[roomID][c.ID()]
+		if callerPS == nil || !callerPS.IsHost {
+			s.userSocketMu.Unlock()
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "only the host can change screen share policy")
+			return
+		}
+		s.screenShareDisabled[roomID] = !req.Allowed
+		if !req.Allowed {
+			for sid, ps := range s.peerStates[roomID] {
+				if ps != nil && !ps.IsHost && ps.IsScreenSharing {
+					ps.IsScreenSharing = false
+					stoppedShares = append(stoppedShares, contracts.ScreenShareDTO{
+						RoomID:    roomID,
+						UserID:    ps.UserID,
+						SocketID:  sid,
+						IsSharing: false,
+					})
+				}
+			}
+		}
+		s.userSocketMu.Unlock()
+
+		policyDTO := contracts.ScreenSharePolicyDTO{
+			RoomID:  roomID,
+			Allowed: req.Allowed,
+		}
+		s.BroadcastRoomEvent(roomID, contracts.EventScreenSharePolicyUpdated, 0, policyDTO)
+		for _, stopped := range stoppedShares {
+			s.BroadcastRoomEvent(roomID, contracts.EventScreenShareStopped, 0, stopped)
+		}
+		s.emitAckOK(c, req.RequestID, policyDTO)
+	})
 
 	// 9. Chat Reaction Command (Chat message creation is strictly REST POST /rooms/:id/messages)
 	s.Server.OnEvent("/", contracts.CmdChatReact, func(c gsocketio.Conn, args []json.RawMessage) {
@@ -1460,6 +1604,7 @@ func (s *SocketServer) registerHandlers() {
 			delete(s.socketRoom, roomID)
 			delete(s.peerStates, roomID)
 			delete(s.lockedRooms, roomID)
+			delete(s.screenShareDisabled, roomID)
 		}
 		s.userSocketMu.Unlock()
 

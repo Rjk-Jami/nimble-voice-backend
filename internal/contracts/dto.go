@@ -235,6 +235,12 @@ type ScreenShareDTO struct {
 	IsSharing bool   `json:"isSharing"`
 }
 
+// ScreenSharePolicyDTO notifies room peers whether non-host screen sharing is allowed.
+type ScreenSharePolicyDTO struct {
+	RoomID  string `json:"roomId"`
+	Allowed bool   `json:"allowed"`
+}
+
 // ChatSenderDTO identifies the author of a chat message.
 type ChatSenderDTO struct {
 	ID        string `json:"id"`

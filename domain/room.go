@@ -28,6 +28,7 @@ type Room struct {
 	HasNativeSpeaker   bool              `gorm:"column:has_native_speaker;default:false" json:"has_native_speaker"`
 	IsLive             bool              `gorm:"column:is_live;default:true" json:"is_live"`
 	HostID             string            `gorm:"column:host_id;not null;index" json:"host_id"`
+	CurrentHostID      string            `gorm:"column:current_host_id;index" json:"current_host_id"`
 	RoomKey            *string           `gorm:"column:room_key;type:varchar(100)" json:"-"`
 	StartedAt          time.Time         `gorm:"column:started_at;autoCreateTime" json:"started_at"`
 	CreatedAt          time.Time         `gorm:"column:created_at;autoCreateTime" json:"created_at"`
