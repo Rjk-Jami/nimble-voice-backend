@@ -105,6 +105,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB, socketServer *server.SocketSer
 	if socketServer != nil {
 		if db != nil {
 			socketServer.SetRoomAuthorizer(room.NewAuthorizer(db))
+			socketServer.SetRoomLifecycleStore(room.NewLifecycleStore(db, socketServer))
 		}
 		sockHandler := socketServer.GinHandler()
 		router.GET("/socket.io/*any", sockHandler)

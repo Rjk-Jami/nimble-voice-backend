@@ -7,6 +7,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// RoomParticipant represents a user's membership row inside a room.
+// Keep RoomID and UserID as non-unique indexes; PostgreSQL partial unique index
+// uq_room_participants_active ON room_participants (room_id, user_id) WHERE left_at IS NULL
+// is managed idempotently by db.MigrateRoomMembershipConstraints.
 type RoomParticipant struct {
 	ID         string     `gorm:"column:id;primaryKey" json:"id"`
 	RoomID     string     `gorm:"column:room_id;not null;index" json:"room_id"`

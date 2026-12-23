@@ -39,6 +39,8 @@ type peerRoomState struct {
 	IsScreenSharing bool
 }
 
+const cmdHostTransfer = "host.transfer"
+
 // SocketServer wraps gsocketio.Server with JWT-authenticated voice room routing and canonical event emission.
 type SocketServer struct {
 	Server         *gsocketio.Server
@@ -55,6 +57,8 @@ type SocketServer struct {
 	allowedOrigins map[string]struct{}
 	authorizerMu   sync.RWMutex
 	roomAuthorizer contracts.RoomAuthorizer
+	lifecycleMu    sync.RWMutex
+	lifecycleStore contracts.RoomLifecycleStore
 }
 
 var _ contracts.RoomBroadcaster = (*SocketServer)(nil)
@@ -105,6 +109,64 @@ func (s *SocketServer) getRoomAuthorizer() contracts.RoomAuthorizer {
 	auth := s.roomAuthorizer
 	s.authorizerMu.RUnlock()
 	return auth
+}
+
+// SetRoomLifecycleStore configures the transactional PostgreSQL lifecycle coordinator.
+func (s *SocketServer) SetRoomLifecycleStore(store contracts.RoomLifecycleStore) {
+	s.lifecycleMu.Lock()
+	s.lifecycleStore = store
+	s.lifecycleMu.Unlock()
+}
+
+func (s *SocketServer) getRoomLifecycleStore() contracts.RoomLifecycleStore {
+	s.lifecycleMu.RLock()
+	store := s.lifecycleStore
+	s.lifecycleMu.RUnlock()
+	return store
+}
+
+func (s *SocketServer) hasOtherUserSocketInRoomLocked(roomID, userID, excludeSID string) bool {
+	if s.socketRoom[roomID] == nil || userID == "" {
+		return false
+	}
+	for otherSID := range s.socketRoom[roomID] {
+		if otherSID == excludeSID {
+			continue
+		}
+		var ps *peerRoomState
+		if s.peerStates[roomID] != nil {
+			ps = s.peerStates[roomID][otherSID]
+		}
+		var uid string
+		if s.presenceStore != nil {
+			uid = s.presenceStore.UserByConnection(otherSID)
+		}
+		if (ps != nil && ps.UserID == userID) || uid == userID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *SocketServer) applyHostChanged(roomID, previousHostID, newHostID string, version int64) {
+	if newHostID == "" {
+		return
+	}
+	s.userSocketMu.Lock()
+	if s.peerStates[roomID] != nil {
+		for _, ps := range s.peerStates[roomID] {
+			if ps != nil {
+				ps.IsHost = ps.UserID == newHostID
+			}
+		}
+	}
+	s.userSocketMu.Unlock()
+
+	s.BroadcastRoomEvent(roomID, contracts.EventRoomHostChanged, version, contracts.RoomHostChangedDTO{
+		RoomID:         roomID,
+		PreviousHostID: previousHostID,
+		NewHostID:      newHostID,
+	})
 }
 
 // SetAllowedOrigins updates the allowlisted CORS and WebSocket origins in a concurrency-safe manner.
@@ -379,17 +441,19 @@ func (s *SocketServer) registerHandlers() {
 		userWentOffline, onlineCount := s.presenceStore.RemoveConnection(userID, sid)
 
 		type leftRoomSnapshot struct {
-			roomID    string
-			remaining int
-			isLocked  bool
-			leaveVer  int64
-			lobbyVer  int64
+			roomID          string
+			remaining       int
+			isLocked        bool
+			leaveVer        int64
+			lobbyVer        int64
+			userStillInRoom bool
 		}
 		var leftRooms []leftRoomSnapshot
 
 		s.userSocketMu.Lock()
 		for roomID, set := range s.socketRoom {
 			if set[sid] {
+				userStillInRoom := s.hasOtherUserSocketInRoomLocked(roomID, userID, sid)
 				delete(set, sid)
 				if s.peerStates[roomID] != nil {
 					delete(s.peerStates[roomID], sid)
@@ -404,18 +468,65 @@ func (s *SocketServer) registerHandlers() {
 					delete(s.lockedRooms, roomID)
 				}
 				leftRooms = append(leftRooms, leftRoomSnapshot{
-					roomID:    roomID,
-					remaining: remaining,
-					isLocked:  isLocked,
-					leaveVer:  leaveVer,
-					lobbyVer:  lobbyVer,
+					roomID:          roomID,
+					remaining:       remaining,
+					isLocked:        isLocked,
+					leaveVer:        leaveVer,
+					lobbyVer:        lobbyVer,
+					userStillInRoom: userStillInRoom,
 				})
 			}
 		}
 		s.userSocketMu.Unlock()
 
 		now := time.Now().UTC().Format(time.RFC3339Nano)
+		store := s.getRoomLifecycleStore()
 		for _, lr := range leftRooms {
+			if lr.userStillInRoom {
+				// Multi-tab safety: another active socket for this user remains in the room.
+				continue
+			}
+
+			if store != nil {
+				res, err := store.LeaveParticipant(lr.roomID, userID, "disconnect")
+				if err != nil {
+					log.Printf("[Socket.IO] OnDisconnect LeaveParticipant failed room=%s user=%s: %v", lr.roomID, userID, err)
+					continue
+				}
+				if !res.WasMember {
+					continue
+				}
+				s.BroadcastRoomEvent(lr.roomID, contracts.EventRoomMemberLeft, res.Version, contracts.RoomMemberLeftDTO{
+					RoomID:   lr.roomID,
+					UserID:   userID,
+					SocketID: sid,
+					Reason:   "disconnect",
+					LeftAt:   now,
+				})
+				if res.RoomEnded {
+					deleted := contracts.RoomDeletedDTO{
+						RoomID: lr.roomID,
+						Reason: "empty",
+					}
+					s.BroadcastRoomEvent(lr.roomID, contracts.EventRoomDeleted, res.Version, deleted)
+					s.BroadcastLobbyEvent(contracts.EventLobbyRoomDeleted, lr.roomID, res.Version, deleted)
+				} else {
+					if res.HostChanged && res.NewHostID != "" {
+						s.applyHostChanged(lr.roomID, res.PreviousHostID, res.NewHostID, res.Version)
+					}
+					s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, lr.roomID, res.Version, contracts.RoomLobbyUpdateDTO{
+						RoomID:       lr.roomID,
+						CurrentSlots: res.RemainingSlots,
+						MaxSlots:     res.MaxSlots,
+						HasFreeSeats: res.RemainingSlots < res.MaxSlots && !res.IsLocked,
+						Status:       "LIVE",
+						IsLocked:     res.IsLocked,
+						HostID:       res.NewHostID,
+					})
+				}
+				continue
+			}
+
 			s.BroadcastRoomEvent(lr.roomID, contracts.EventRoomMemberLeft, lr.leaveVer, contracts.RoomMemberLeftDTO{
 				RoomID:   lr.roomID,
 				UserID:   userID,
@@ -540,9 +651,23 @@ func (s *SocketServer) registerHandlers() {
 		}
 
 		isHost := false
+		var (
+			hasRoomMeta  bool
+			roomMaxSlots int
+			roomIsLocked bool
+		)
 		if authorizer := s.getRoomAuthorizer(); authorizer != nil {
 			if host, err := authorizer.IsRoomHost(roomID, authCtx.UserID); err == nil && host {
 				isHost = true
+			}
+			if metaProvider, ok := authorizer.(interface {
+				GetRoomJoinMetadata(roomID string) (maxSlots int, isLocked bool, exists bool, err error)
+			}); ok {
+				if maxSlots, locked, exists, err := metaProvider.GetRoomJoinMetadata(roomID); err == nil && exists {
+					hasRoomMeta = true
+					roomMaxSlots = maxSlots
+					roomIsLocked = locked
+				}
 			}
 		}
 
@@ -587,6 +712,25 @@ func (s *SocketServer) registerHandlers() {
 				staleSIDs = append(staleSIDs, existingSID)
 			}
 		}
+
+		// Enforce room lock and capacity before admitting new users while allowing same-user reconnect replacement.
+		_, alreadySameSocket := s.socketRoom[roomID][c.ID()]
+		isExistingMember := alreadySameSocket || len(staleSIDs) > 0
+		effectiveLocked := s.lockedRooms[roomID] || (hasRoomMeta && roomIsLocked)
+		if effectiveLocked && !isHost && !isExistingMember {
+			s.userSocketMu.Unlock()
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeRoomLocked, "room is locked by the host")
+			return
+		}
+		if hasRoomMeta && roomMaxSlots >= 2 && !isExistingMember {
+			activeCount := len(s.socketRoom[roomID]) - len(staleSIDs)
+			if activeCount >= roomMaxSlots {
+				s.userSocketMu.Unlock()
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeRoomFull, "room is currently full")
+				return
+			}
+		}
+
 		for _, staleSID := range staleSIDs {
 			delete(s.socketRoom[roomID], staleSID)
 			if s.peerStates[roomID] != nil {
@@ -717,6 +861,7 @@ func (s *SocketServer) registerHandlers() {
 			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "not a member of this room")
 			return
 		}
+		userStillInRoom := s.hasOtherUserSocketInRoomLocked(roomID, authCtx.UserID, c.ID())
 		delete(s.socketRoom[roomID], c.ID())
 		if s.peerStates[roomID] != nil {
 			delete(s.peerStates[roomID], c.ID())
@@ -735,26 +880,67 @@ func (s *SocketServer) registerHandlers() {
 		c.Leave(roomID)
 
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		s.emitEnvelopeToRoomExcept(roomID, contracts.EventRoomMemberLeft, leaveVer, c, contracts.RoomMemberLeftDTO{
-			RoomID:   roomID,
-			UserID:   authCtx.UserID,
-			SocketID: c.ID(),
-			Reason:   "left",
-			LeftAt:   now,
-		})
-		if remaining == 0 {
-			s.BroadcastLobbyEvent(contracts.EventLobbyRoomDeleted, roomID, lobbyVer, contracts.RoomDeletedDTO{
-				RoomID: roomID,
-				Reason: "empty",
-			})
-		} else {
-			s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, lobbyVer, contracts.RoomLobbyUpdateDTO{
-				RoomID:       roomID,
-				CurrentSlots: remaining,
-				HasFreeSeats: true,
-				Status:       "LIVE",
-				IsLocked:     isLocked,
-			})
+		if !userStillInRoom {
+			if store := s.getRoomLifecycleStore(); store != nil {
+				res, err := store.LeaveParticipant(roomID, authCtx.UserID, "left")
+				if err != nil {
+					log.Printf("[Socket.IO] room.leave LeaveParticipant failed room=%s user=%s: %v", roomID, authCtx.UserID, err)
+					s.emitAckError(c, req.RequestID, contracts.ErrCodeInternal, "failed to persist room departure")
+					return
+				}
+				if res.WasMember {
+					if res.RoomEnded {
+						deleted := contracts.RoomDeletedDTO{
+							RoomID: roomID,
+							Reason: "empty",
+						}
+						s.BroadcastRoomEvent(roomID, contracts.EventRoomDeleted, res.Version, deleted)
+						s.BroadcastLobbyEvent(contracts.EventLobbyRoomDeleted, roomID, res.Version, deleted)
+					} else {
+						s.emitEnvelopeToRoomExcept(roomID, contracts.EventRoomMemberLeft, res.Version, c, contracts.RoomMemberLeftDTO{
+							RoomID:   roomID,
+							UserID:   authCtx.UserID,
+							SocketID: c.ID(),
+							Reason:   "left",
+							LeftAt:   now,
+						})
+						if res.HostChanged && res.NewHostID != "" {
+							s.applyHostChanged(roomID, res.PreviousHostID, res.NewHostID, res.Version)
+						}
+						s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, res.Version, contracts.RoomLobbyUpdateDTO{
+							RoomID:       roomID,
+							CurrentSlots: res.RemainingSlots,
+							MaxSlots:     res.MaxSlots,
+							HasFreeSeats: res.RemainingSlots < res.MaxSlots && !res.IsLocked,
+							Status:       "LIVE",
+							IsLocked:     res.IsLocked,
+							HostID:       res.NewHostID,
+						})
+					}
+				}
+			} else {
+				s.emitEnvelopeToRoomExcept(roomID, contracts.EventRoomMemberLeft, leaveVer, c, contracts.RoomMemberLeftDTO{
+					RoomID:   roomID,
+					UserID:   authCtx.UserID,
+					SocketID: c.ID(),
+					Reason:   "left",
+					LeftAt:   now,
+				})
+				if remaining == 0 {
+					s.BroadcastLobbyEvent(contracts.EventLobbyRoomDeleted, roomID, lobbyVer, contracts.RoomDeletedDTO{
+						RoomID: roomID,
+						Reason: "empty",
+					})
+				} else {
+					s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, lobbyVer, contracts.RoomLobbyUpdateDTO{
+						RoomID:       roomID,
+						CurrentSlots: remaining,
+						HasFreeSeats: true,
+						Status:       "LIVE",
+						IsLocked:     isLocked,
+					})
+				}
+			}
 		}
 
 		s.emitAckOK(c, req.RequestID, contracts.RoomLeaveAckDTO{
@@ -1212,24 +1398,41 @@ func (s *SocketServer) registerHandlers() {
 			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "not a member of this room")
 			return
 		}
-		authorizer := s.getRoomAuthorizer()
-		if authorizer == nil {
-			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "host authorization unavailable")
-			return
-		}
-		isHost, err := authorizer.IsRoomHost(roomID, authCtx.UserID)
-		if err != nil || !isHost {
-			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "only the room host can kick participants")
-			return
+		kickReason := strings.TrimSpace(req.Reason)
+		if kickReason == "" {
+			kickReason = "Host removed you from the voice room"
 		}
 
 		var (
+			storeRes   contracts.LeaveRoomResult
+			hasStore   bool
 			targetSIDs []string
 			remaining  int
 			isLocked   bool
 			leaveVer   int64
 			lobbyVer   int64
 		)
+
+		if store := s.getRoomLifecycleStore(); store != nil {
+			res, err := store.KickParticipant(roomID, authCtx.UserID, targetUserID, kickReason)
+			if err != nil {
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, err.Error())
+				return
+			}
+			storeRes = res
+			hasStore = true
+		} else {
+			authorizer := s.getRoomAuthorizer()
+			if authorizer == nil {
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "host authorization unavailable")
+				return
+			}
+			isHost, err := authorizer.IsRoomHost(roomID, authCtx.UserID)
+			if err != nil || !isHost {
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "only the room host can kick participants")
+				return
+			}
+		}
 
 		s.userSocketMu.Lock()
 		for sid := range s.socketRoom[roomID] {
@@ -1249,6 +1452,10 @@ func (s *SocketServer) registerHandlers() {
 		isLocked = s.lockedRooms[roomID]
 		leaveVer = s.nextRoomVersionLocked(roomID)
 		lobbyVer = s.nextRoomVersionLocked(roomID)
+		if hasStore && storeRes.Version > 0 {
+			leaveVer = storeRes.Version
+			lobbyVer = storeRes.Version
+		}
 		if remaining == 0 {
 			delete(s.socketRoom, roomID)
 			delete(s.peerStates, roomID)
@@ -1265,11 +1472,6 @@ func (s *SocketServer) registerHandlers() {
 		}
 		s.connsMu.RUnlock()
 
-		kickReason := strings.TrimSpace(req.Reason)
-		if kickReason == "" {
-			kickReason = "Host removed you from the voice room"
-		}
-
 		kickDTO := contracts.ModerationParticipantKickedDTO{
 			RoomID:       roomID,
 			TargetUserID: targetUserID,
@@ -1278,7 +1480,7 @@ func (s *SocketServer) registerHandlers() {
 		}
 		for _, tc := range targetConns {
 			tc.Leave(roomID)
-			s.emitEnvelopeToConn(tc, contracts.EventModerationParticipantKicked, roomID, 0, kickDTO)
+			s.emitEnvelopeToConn(tc, contracts.EventModerationParticipantKicked, roomID, leaveVer, kickDTO)
 		}
 
 		now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1302,7 +1504,29 @@ func (s *SocketServer) registerHandlers() {
 			}
 		}
 
-		if remaining == 0 {
+		if hasStore {
+			if storeRes.RoomEnded {
+				deleted := contracts.RoomDeletedDTO{
+					RoomID: roomID,
+					Reason: "empty",
+				}
+				s.BroadcastRoomEvent(roomID, contracts.EventRoomDeleted, lobbyVer, deleted)
+				s.BroadcastLobbyEvent(contracts.EventLobbyRoomDeleted, roomID, lobbyVer, deleted)
+			} else {
+				if storeRes.HostChanged && storeRes.NewHostID != "" {
+					s.applyHostChanged(roomID, storeRes.PreviousHostID, storeRes.NewHostID, lobbyVer)
+				}
+				s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, lobbyVer, contracts.RoomLobbyUpdateDTO{
+					RoomID:       roomID,
+					CurrentSlots: storeRes.RemainingSlots,
+					MaxSlots:     storeRes.MaxSlots,
+					HasFreeSeats: storeRes.RemainingSlots < storeRes.MaxSlots && !storeRes.IsLocked,
+					Status:       "LIVE",
+					IsLocked:     storeRes.IsLocked,
+					HostID:       storeRes.NewHostID,
+				})
+			}
+		} else if remaining == 0 {
 			s.BroadcastLobbyEvent(contracts.EventLobbyRoomDeleted, roomID, lobbyVer, contracts.RoomDeletedDTO{
 				RoomID: roomID,
 				Reason: "empty",
@@ -1347,15 +1571,37 @@ func (s *SocketServer) registerHandlers() {
 			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "not a member of this room")
 			return
 		}
-		authorizer := s.getRoomAuthorizer()
-		if authorizer == nil {
-			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "host authorization unavailable")
-			return
-		}
-		isHost, err := authorizer.IsRoomHost(roomID, authCtx.UserID)
-		if err != nil || !isHost {
-			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "only the room host can lock the room")
-			return
+
+		var (
+			lockVer      int64
+			lobbyVer     int64
+			maxSlots     int
+			currentSlots int
+			hasFreeSeats bool
+		)
+
+		if store := s.getRoomLifecycleStore(); store != nil {
+			ver, ms, cs, err := store.SetRoomLocked(roomID, authCtx.UserID, req.IsLocked)
+			if err != nil {
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, err.Error())
+				return
+			}
+			lockVer = ver
+			lobbyVer = ver
+			maxSlots = ms
+			currentSlots = cs
+			hasFreeSeats = !req.IsLocked && currentSlots < maxSlots
+		} else {
+			authorizer := s.getRoomAuthorizer()
+			if authorizer == nil {
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "host authorization unavailable")
+				return
+			}
+			isHost, err := authorizer.IsRoomHost(roomID, authCtx.UserID)
+			if err != nil || !isHost {
+				s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "only the room host can lock the room")
+				return
+			}
 		}
 
 		s.userSocketMu.Lock()
@@ -1364,8 +1610,20 @@ func (s *SocketServer) registerHandlers() {
 		}
 		s.lockedRooms[roomID] = req.IsLocked
 		remaining := len(s.socketRoom[roomID])
-		lockVer := s.nextRoomVersionLocked(roomID)
-		lobbyVer := s.nextRoomVersionLocked(roomID)
+		if lockVer <= s.roomVersions[roomID] {
+			lockVer = s.nextRoomVersionLocked(roomID)
+		} else {
+			s.roomVersions[roomID] = lockVer
+		}
+		if lobbyVer <= s.roomVersions[roomID] {
+			lobbyVer = s.nextRoomVersionLocked(roomID)
+		} else {
+			s.roomVersions[roomID] = lobbyVer
+		}
+		if currentSlots == 0 {
+			currentSlots = remaining
+			hasFreeSeats = !req.IsLocked
+		}
 		s.userSocketMu.Unlock()
 
 		s.BroadcastRoomEvent(roomID, contracts.EventModerationRoomLocked, lockVer, contracts.ModerationRoomLockedDTO{
@@ -1375,14 +1633,74 @@ func (s *SocketServer) registerHandlers() {
 		})
 		s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, lobbyVer, contracts.RoomLobbyUpdateDTO{
 			RoomID:       roomID,
-			CurrentSlots: remaining,
-			HasFreeSeats: !req.IsLocked,
+			CurrentSlots: currentSlots,
+			MaxSlots:     maxSlots,
+			HasFreeSeats: hasFreeSeats,
 			Status:       "LIVE",
 			IsLocked:     req.IsLocked,
 		})
 		s.emitAckOK(c, req.RequestID, contracts.ModerationLockAckDTO{
 			RoomID:   roomID,
 			IsLocked: req.IsLocked,
+		})
+	})
+
+	s.Server.OnEvent("/", cmdHostTransfer, func(c gsocketio.Conn, args []json.RawMessage) {
+		var req struct {
+			RequestID string `json:"requestId"`
+			RoomID    string `json:"roomId"`
+			NewHostID string `json:"newHostId"`
+		}
+		if err := decodeCommandPayload(args, &req); err != nil {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeValidation, "invalid host.transfer payload")
+			return
+		}
+		authCtx, ok := s.requireAuth(c)
+		if !ok {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeUnauthorized, "unauthorized")
+			return
+		}
+		roomID := strings.TrimSpace(req.RoomID)
+		newHostID := strings.TrimSpace(req.NewHostID)
+		if roomID == "" || newHostID == "" {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeValidation, "roomId and newHostId are required")
+			return
+		}
+		if !s.isSocketMember(roomID, c.ID()) {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "not a member of this room")
+			return
+		}
+
+		store := s.getRoomLifecycleStore()
+		if store == nil {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, "host transfer unavailable")
+			return
+		}
+
+		ver, prevHostID, err := store.TransferHost(roomID, authCtx.UserID, newHostID)
+		if err != nil {
+			s.emitAckError(c, req.RequestID, contracts.ErrCodeForbidden, err.Error())
+			return
+		}
+
+		s.applyHostChanged(roomID, prevHostID, newHostID, ver)
+		s.userSocketMu.RLock()
+		remaining := len(s.socketRoom[roomID])
+		isLocked := s.lockedRooms[roomID]
+		s.userSocketMu.RUnlock()
+
+		s.BroadcastLobbyEvent(contracts.EventLobbyRoomUpdated, roomID, ver, contracts.RoomLobbyUpdateDTO{
+			RoomID:       roomID,
+			CurrentSlots: remaining,
+			HasFreeSeats: !isLocked,
+			Status:       "LIVE",
+			IsLocked:     isLocked,
+			HostID:       newHostID,
+		})
+		s.emitAckOK(c, req.RequestID, contracts.RoomHostChangedDTO{
+			RoomID:         roomID,
+			PreviousHostID: prevHostID,
+			NewHostID:      newHostID,
 		})
 	})
 

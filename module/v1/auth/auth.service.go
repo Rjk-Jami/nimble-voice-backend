@@ -11,9 +11,15 @@ import (
 	"nimble-voice-backend/utils/httpx"
 	"nimble-voice-backend/utils/jwt"
 
+	"github.com/lucsky/cuid"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
+
+// GenerateGuestID returns a collision-free CUID for guest user accounts.
+func GenerateGuestID() string {
+	return cuid.New()
+}
 
 type AuthServiceInterface interface {
 	CreateGuest(dto *GuestAuthDto) httpx.APIResponse
@@ -56,9 +62,7 @@ func (s *AuthService) CreateGuest(dto *GuestAuthDto) httpx.APIResponse {
 	}
 	portfolioBytes, _ := json.Marshal(portfolioMap)
 
-	todayStr := time.Now().Format("20060102")
-	seq := r.Intn(900) + 100
-	guestID := fmt.Sprintf("user%s%03d", todayStr, seq)
+	guestID := GenerateGuestID()
 
 	guestUser := domain.User{
 		ID:               guestID,

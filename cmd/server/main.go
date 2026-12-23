@@ -62,7 +62,14 @@ func main() {
 		log.Fatalf("Socket server init error: %v", err)
 	}
 	if database != nil {
+		roomLifecycle := room.NewLifecycleStore(database, sockServer)
+		if closedRows, endedRooms, recErr := roomLifecycle.RunStartupCrashRecovery(); recErr != nil {
+			log.Fatalf("Startup crash recovery error: %v", recErr)
+		} else if closedRows > 0 || endedRooms > 0 {
+			log.Printf("Startup crash recovery: closed %d orphaned participants, ended %d stale rooms", closedRows, endedRooms)
+		}
 		sockServer.SetRoomAuthorizer(room.NewAuthorizer(database))
+		sockServer.SetRoomLifecycleStore(roomLifecycle)
 	}
 	defer sockServer.Close()
 
@@ -86,7 +93,6 @@ func main() {
 	go func() {
 		fmt.Printf("🚀 Server running on port :%s (Mode: %s)\n", cfg.Port, cfg.Environment)
 		fmt.Println("⚡ Real-Time Socket.IO v4 mounted on /socket.io/")
-		fmt.Println("👥 Native WebSocket presence mounted on /ws/presence")
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server Listen error: %v", err)
 		}

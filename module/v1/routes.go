@@ -21,8 +21,12 @@ func RegisterV1Routes(router *gin.RouterGroup, cfg *config.Config, db *gorm.DB, 
 	auth.AuthModule(router.Group("/auth"), db)
 
 	// Rooms: /rooms (CRUD, join, leave)
-	room.RoomModule(router.Group("/rooms"), db)
-	room.RoomModule(router.Group("/room"), db) // Singular alias
+	defaultMax := 6
+	if cfg != nil && cfg.RoomDefaultMaxParticipants >= 2 && cfg.RoomDefaultMaxParticipants <= 20 {
+		defaultMax = cfg.RoomDefaultMaxParticipants
+	}
+	room.RoomModule(router.Group("/rooms"), db, defaultMax)
+	room.RoomModule(router.Group("/room"), db, defaultMax) // Singular alias
 
 	// Chat backchannel: /rooms/:roomId/messages (avoid typed-nil contracts.RoomBroadcaster trap)
 	var broadcasters []contracts.RoomBroadcaster

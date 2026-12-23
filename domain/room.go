@@ -16,11 +16,13 @@ type Room struct {
 	Flag               string            `gorm:"column:flag;type:varchar(10)" json:"flag"`
 	CEFRLevel          string            `gorm:"column:cefr_level;default:'ANY';type:varchar(10)" json:"cefr_level"`
 	LevelLabel         string            `gorm:"column:level_label;type:varchar(50)" json:"level_label"`
-	MaxSlots           int               `gorm:"column:max_slots;default:5" json:"max_slots"`
+	MaxSlots           int               `gorm:"column:max_slots;default:6" json:"max_slots"`
 	CurrentSlots       int               `gorm:"column:current_slots;default:1" json:"current_slots"`
 	TopicTag           string            `gorm:"column:topic_tag;type:varchar(100)" json:"topic_tag"`
 	Tags               datatypes.JSON    `gorm:"column:tags;type:jsonb" json:"tags"`
 	Status             string            `gorm:"column:status;default:'LIVE';type:varchar(20);index" json:"status"` // LIVE, WAITING, ENDED
+	Version            int64             `gorm:"column:version;default:1;not null" json:"version"`
+	IsLocked           bool              `gorm:"column:is_locked;default:false;not null" json:"is_locked"`
 	IsBeginnerFriendly bool              `gorm:"column:is_beginner_friendly;default:true" json:"is_beginner_friendly"`
 	HasFreeSeats       bool              `gorm:"column:has_free_seats;default:true" json:"has_free_seats"`
 	HasNativeSpeaker   bool              `gorm:"column:has_native_speaker;default:false" json:"has_native_speaker"`
@@ -42,6 +44,9 @@ func (Room) TableName() string {
 func (r *Room) BeforeCreate(tx *gorm.DB) (err error) {
 	if r.ID == "" {
 		r.ID = cuid.New()
+	}
+	if r.Version < 1 {
+		r.Version = 1
 	}
 	if len(r.Tags) == 0 {
 		r.Tags = datatypes.JSON([]byte(`[]`))

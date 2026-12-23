@@ -8,10 +8,43 @@ import (
 	"nimble-voice-backend/config"
 	"nimble-voice-backend/domain"
 
-	"gorm.io/datatypes"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+const dedupeActiveParticipantsSQL = `
+WITH ranked_active AS (
+	SELECT id, ROW_NUMBER() OVER (
+		PARTITION BY room_id, user_id
+		ORDER BY joined_at DESC, id DESC
+	) AS rn
+	FROM room_participants
+	WHERE left_at IS NULL
+)
+UPDATE room_participants
+SET left_at = NOW()
+WHERE id IN (
+	SELECT id FROM ranked_active WHERE rn > 1
+);`
+
+const createActiveParticipantIndexSQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS uq_room_participants_active
+ON room_participants (room_id, user_id)
+WHERE left_at IS NULL;`
+
+// MigrateRoomMembershipConstraints deduplicates active participant rows and enforces
+// partial unique index uq_room_participants_active on (room_id, user_id) WHERE left_at IS NULL.
+func MigrateRoomMembershipConstraints(database *gorm.DB) error {
+	if err := database.Exec(dedupeActiveParticipantsSQL).Error; err != nil {
+		return fmt.Errorf("deduplicate active room_participants: %w", err)
+	}
+
+	if err := database.Exec(createActiveParticipantIndexSQL).Error; err != nil {
+		return fmt.Errorf("create uq_room_participants_active index: %w", err)
+	}
+
+	return nil
+}
 
 func ConnectPostgres(cfg *config.Config) (*gorm.DB, error) {
 	dsn := fmt.Sprintf(
@@ -47,6 +80,11 @@ func ConnectPostgres(cfg *config.Config) (*gorm.DB, error) {
 		log.Printf("AutoMigrate error: %v", err)
 	}
 
+	// Enforce active (room_id, user_id) uniqueness after deduplication
+	if err := MigrateRoomMembershipConstraints(db); err != nil {
+		return nil, err
+	}
+
 	// Configure connection pool to eliminate handshake delays on concurrent bursts
 	sqlDB, err := db.DB()
 	if err == nil {
@@ -63,9 +101,6 @@ func ConnectPostgres(cfg *config.Config) (*gorm.DB, error) {
 
 	// Seed topic prompts if empty
 	seedTopicPrompts(db)
-
-	// Seed default community rooms if empty
-	seedDefaultRooms(db)
 
 	return db, nil
 }
@@ -111,67 +146,4 @@ func seedTopicPrompts(db *gorm.DB) {
 	for _, p := range defaultPrompts {
 		_ = db.Create(&p)
 	}
-}
-
-func seedDefaultRooms(db *gorm.DB) {
-	var count int64
-	db.Model(&domain.Room{}).Count(&count)
-	if count > 0 {
-		return
-	}
-
-	host := domain.User{
-		ID:               "host-community",
-		Name:             "Nimble Community Host",
-		AvatarURL:        "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80",
-		Location:         "Global",
-		NativeLanguage:   "English",
-		LearningLanguage: "Spanish",
-		IsVerified:       true,
-		Role:             "user",
-	}
-	_ = db.FirstOrCreate(&host, domain.User{ID: "host-community"})
-
-	englishRoom := domain.Room{
-		ID:                 "room-english-lounge",
-		Title:              "Global English Lounge: Casual chat, culture & daily life",
-		Topic:              "Casual chat, culture & daily life",
-		Language:           "English",
-		Flag:               "🇬🇧",
-		CEFRLevel:          "B1",
-		LevelLabel:         "Intermediate B1",
-		MaxSlots:           6,
-		CurrentSlots:       0,
-		TopicTag:           "Casual & Life",
-		Tags:               datatypes.JSON([]byte(`["Casual & Life", "Culture"]`)),
-		Status:             "LIVE",
-		IsBeginnerFriendly: true,
-		HasFreeSeats:       true,
-		HasNativeSpeaker:   false,
-		IsLive:             true,
-		HostID:             host.ID,
-	}
-
-	spanishRoom := domain.Room{
-		ID:                 "room-spanish-corner",
-		Title:              "Spanish Practice Corner: Saludos, viajes y vida cotidiana",
-		Topic:              "Saludos, viajes y vida cotidiana",
-		Language:           "Spanish",
-		Flag:               "🇪🇸",
-		CEFRLevel:          "A2",
-		LevelLabel:         "Beginner A2",
-		MaxSlots:           5,
-		CurrentSlots:       0,
-		TopicTag:           "Grammar & Vocab",
-		Tags:               datatypes.JSON([]byte(`["Grammar & Vocab", "Beginners"]`)),
-		Status:             "LIVE",
-		IsBeginnerFriendly: true,
-		HasFreeSeats:       true,
-		HasNativeSpeaker:   false,
-		IsLive:             true,
-		HostID:             host.ID,
-	}
-
-	_ = db.Create(&englishRoom)
-	_ = db.Create(&spanishRoom)
 }

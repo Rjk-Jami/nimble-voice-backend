@@ -1263,3 +1263,306 @@ func TestSocketServer_NewSocketServerWithOriginsAndSetAllowedOrigins(t *testing.
 		t.Fatalf("expected 403 after SetAllowedOrigins removed old origin, got %d", respOld.StatusCode)
 	}
 }
+
+type mockRoomLifecycleStore struct {
+	mu           sync.Mutex
+	leaveCalls   []string
+	kickCalls    []string
+	lockCalls    []bool
+	transferCall string
+
+	leaveFn    func(roomID, userID, reason string) (contracts.LeaveRoomResult, error)
+	kickFn     func(roomID, actorUserID, targetUserID, reason string) (contracts.LeaveRoomResult, error)
+	transferFn func(roomID, actorUserID, newHostID string) (int64, string, error)
+	lockFn     func(roomID, actorUserID string, isLocked bool) (int64, int, int, error)
+}
+
+func (m *mockRoomLifecycleStore) LeaveParticipant(roomID, userID, reason string) (contracts.LeaveRoomResult, error) {
+	m.mu.Lock()
+	m.leaveCalls = append(m.leaveCalls, roomID+":"+userID+":"+reason)
+	fn := m.leaveFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(roomID, userID, reason)
+	}
+	return contracts.LeaveRoomResult{WasMember: true, RemainingSlots: 1, MaxSlots: 5, Version: 2}, nil
+}
+
+func (m *mockRoomLifecycleStore) KickParticipant(roomID, actorUserID, targetUserID, reason string) (contracts.LeaveRoomResult, error) {
+	m.mu.Lock()
+	m.kickCalls = append(m.kickCalls, roomID+":"+actorUserID+"->"+targetUserID)
+	fn := m.kickFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(roomID, actorUserID, targetUserID, reason)
+	}
+	return contracts.LeaveRoomResult{WasMember: true, RemainingSlots: 1, MaxSlots: 5, Version: 3}, nil
+}
+
+func (m *mockRoomLifecycleStore) TransferHost(roomID, actorUserID, newHostID string) (int64, string, error) {
+	m.mu.Lock()
+	m.transferCall = roomID + ":" + actorUserID + "->" + newHostID
+	fn := m.transferFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(roomID, actorUserID, newHostID)
+	}
+	return 4, actorUserID, nil
+}
+
+func (m *mockRoomLifecycleStore) SetRoomLocked(roomID, actorUserID string, isLocked bool) (int64, int, int, error) {
+	m.mu.Lock()
+	m.lockCalls = append(m.lockCalls, isLocked)
+	fn := m.lockFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(roomID, actorUserID, isLocked)
+	}
+	return 5, 5, 2, nil
+}
+
+func (m *mockRoomLifecycleStore) RunStartupCrashRecovery() (int64, int64, error) {
+	return 0, 0, nil
+}
+
+func TestSocket_RoomLeave_HostAutoTransfer(t *testing.T) {
+	sockServer, ts := setupTestServer(t)
+	defer ts.Close()
+	defer sockServer.Close()
+
+	store := &mockRoomLifecycleStore{
+		leaveFn: func(roomID, userID, reason string) (contracts.LeaveRoomResult, error) {
+			return contracts.LeaveRoomResult{
+				WasMember:      true,
+				RemainingSlots: 1,
+				MaxSlots:       5,
+				RoomEnded:      false,
+				IsLocked:       false,
+				Version:        7,
+				HostChanged:    true,
+				PreviousHostID: "host-a",
+				NewHostID:      "peer-b",
+			}, nil
+		},
+	}
+	sockServer.SetRoomLifecycleStore(store)
+
+	hostClient, _ := dialWSSocketClient(t, ts.URL, fmt.Sprintf(`{"token":"Bearer %s"}`, makeTestJWT(t, "host-a", "host@example.com", "USER")))
+	defer hostClient.close()
+	peerClient, _ := dialWSSocketClient(t, ts.URL, fmt.Sprintf(`{"token":"Bearer %s"}`, makeTestJWT(t, "peer-b", "peer@example.com", "USER")))
+	defer peerClient.close()
+
+	roomID := "room-host-transfer"
+	_ = peerClient.emitCommand(contracts.CmdLobbyJoin, map[string]any{"requestId": "p-lobby"})
+	_, _ = peerClient.waitForAck("p-lobby", time.Second)
+
+	_ = hostClient.emitCommand(contracts.CmdRoomJoin, map[string]any{"requestId": "h-join", "roomId": roomID})
+	_, _ = hostClient.waitForAck("h-join", time.Second)
+	_ = peerClient.emitCommand(contracts.CmdRoomJoin, map[string]any{"requestId": "p-join", "roomId": roomID})
+	_, _ = peerClient.waitForAck("p-join", time.Second)
+
+	// Host leaves -> peer must receive room.member_left, room.host_changed, and lobby.room_updated
+	_ = hostClient.emitCommand(contracts.CmdRoomLeave, map[string]any{"requestId": "h-leave", "roomId": roomID})
+	if ack, ok := hostClient.waitForAck("h-leave", time.Second); !ok || !ack.Ok {
+		t.Fatalf("expected room.leave ack ok=true, got ok=%v ack=%+v", ok, ack)
+	}
+
+	if evLeft, ok := peerClient.waitForEvent(contracts.EventRoomMemberLeft, time.Second); !ok {
+		t.Fatalf("expected room.member_left event on peer")
+	} else {
+		env := assertValidEnvelope(t, evLeft.Payload, contracts.EventRoomMemberLeft)
+		if env.Version != 7 {
+			t.Fatalf("expected room.member_left version=7, got %d", env.Version)
+		}
+	}
+
+	if evHost, ok := peerClient.waitForEvent(contracts.EventRoomHostChanged, time.Second); !ok {
+		t.Fatalf("expected room.host_changed event on peer")
+	} else {
+		env := assertValidEnvelope(t, evHost.Payload, contracts.EventRoomHostChanged)
+		var hc contracts.RoomHostChangedDTO
+		_ = json.Unmarshal(env.Data, &hc)
+		if hc.PreviousHostID != "host-a" || hc.NewHostID != "peer-b" {
+			t.Fatalf("unexpected room.host_changed payload: %+v", hc)
+		}
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.leaveCalls) != 1 || store.leaveCalls[0] != roomID+":host-a:left" {
+		t.Fatalf("unexpected LeaveParticipant calls: %v", store.leaveCalls)
+	}
+}
+
+func TestSocket_Disconnect_MultiTabDeduplication(t *testing.T) {
+	sockServer, ts := setupTestServer(t)
+	defer ts.Close()
+	defer sockServer.Close()
+
+	store := &mockRoomLifecycleStore{}
+	sockServer.SetRoomLifecycleStore(store)
+
+	token := makeTestJWT(t, "multitab-room-user", "mt@example.com", "USER")
+	tab1, _ := dialWSSocketClient(t, ts.URL, fmt.Sprintf(`{"token":"Bearer %s"}`, token))
+	tab2, _ := dialWSSocketClient(t, ts.URL, fmt.Sprintf(`{"token":"Bearer %s"}`, token))
+
+	roomID := "room-multitab-dc"
+	_ = tab1.emitCommand(contracts.CmdRoomJoin, map[string]any{"requestId": "t1-join", "roomId": roomID})
+	ack1, ok := tab1.waitForAck("t1-join", time.Second)
+	if !ok || !ack1.Ok {
+		t.Fatalf("tab1 join failed")
+	}
+	var j1 contracts.RoomJoinAckDTO
+	_ = json.Unmarshal(*ack1.Data, &j1)
+
+	// Simulate second active socket for the same user in socketRoom/peerStates
+	// (room.join itself evicts duplicate sockets for reload safety; multi-tab presence
+	// is represented by two sockets referencing the same userID in socketRoom).
+	_ = tab2.emitCommand(contracts.CmdLobbyJoin, map[string]any{"requestId": "t2-lobby"})
+	_, _ = tab2.waitForAck("t2-lobby", time.Second)
+
+	var tab2SID string
+	sockServer.connsMu.RLock()
+	for sid := range sockServer.conns {
+		if sid != j1.SocketID {
+			tab2SID = sid
+			break
+		}
+	}
+	sockServer.connsMu.RUnlock()
+	if tab2SID == "" {
+		t.Fatalf("could not locate tab2 socket ID")
+	}
+
+	sockServer.userSocketMu.Lock()
+	sockServer.socketRoom[roomID][tab2SID] = true
+	sockServer.peerStates[roomID][tab2SID] = &peerRoomState{UserID: "multitab-room-user", Email: "mt@example.com"}
+	sockServer.userSocketMu.Unlock()
+
+	// Disconnect tab1 -> LeaveParticipant must NOT be called because tab2 is still in the room
+	_ = tab1.sendRaw("41")
+	tab1.close()
+	time.Sleep(80 * time.Millisecond)
+
+	store.mu.Lock()
+	callsAfterTab1 := len(store.leaveCalls)
+	store.mu.Unlock()
+	if callsAfterTab1 != 0 {
+		t.Fatalf("expected 0 LeaveParticipant calls after closing tab1, got %d", callsAfterTab1)
+	}
+
+	// Disconnect tab2 -> final socket closed, LeaveParticipant MUST be called exactly once
+	_ = tab2.sendRaw("41")
+	tab2.close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		n := len(store.leaveCalls)
+		store.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.leaveCalls) != 1 || store.leaveCalls[0] != roomID+":multitab-room-user:disconnect" {
+		t.Fatalf("expected 1 LeaveParticipant disconnect call after closing tab2, got %v", store.leaveCalls)
+	}
+}
+
+func TestSocket_ModerationKickAndLock(t *testing.T) {
+	sockServer, ts := setupTestServer(t)
+	defer ts.Close()
+	defer sockServer.Close()
+
+	store := &mockRoomLifecycleStore{
+		lockFn: func(roomID, actorUserID string, isLocked bool) (int64, int, int, error) {
+			if actorUserID != "mod-host" {
+				return 0, 0, 0, fmt.Errorf("only the room host can lock")
+			}
+			return 10, 5, 2, nil
+		},
+		kickFn: func(roomID, actorUserID, targetUserID, reason string) (contracts.LeaveRoomResult, error) {
+			if actorUserID != "mod-host" {
+				return contracts.LeaveRoomResult{}, fmt.Errorf("only the room host can kick")
+			}
+			return contracts.LeaveRoomResult{
+				WasMember:      true,
+				RemainingSlots: 1,
+				MaxSlots:       5,
+				Version:        11,
+				IsLocked:       true,
+			}, nil
+		},
+	}
+	sockServer.SetRoomLifecycleStore(store)
+
+	hostClient, _ := dialWSSocketClient(t, ts.URL, fmt.Sprintf(`{"token":"Bearer %s"}`, makeTestJWT(t, "mod-host", "mh@example.com", "USER")))
+	defer hostClient.close()
+	targetClient, _ := dialWSSocketClient(t, ts.URL, fmt.Sprintf(`{"token":"Bearer %s"}`, makeTestJWT(t, "mod-target", "mt@example.com", "USER")))
+	defer targetClient.close()
+
+	roomID := "room-mod-lifecycle"
+	_ = hostClient.emitCommand(contracts.CmdRoomJoin, map[string]any{"requestId": "mh-join", "roomId": roomID})
+	_, _ = hostClient.waitForAck("mh-join", time.Second)
+	_ = targetClient.emitCommand(contracts.CmdRoomJoin, map[string]any{"requestId": "mt-join", "roomId": roomID})
+	_, _ = targetClient.waitForAck("mt-join", time.Second)
+
+	// Non-host lock attempt fails closed
+	_ = targetClient.emitCommand(contracts.CmdModerationLockRoom, map[string]any{"requestId": "bad-lock", "roomId": roomID, "isLocked": true})
+	if ack, ok := targetClient.waitForAck("bad-lock", time.Second); !ok || ack.Ok || ack.Error == nil || ack.Error.Code != contracts.ErrCodeForbidden {
+		t.Fatalf("expected FORBIDDEN on non-host lock, got ok=%v ack=%+v", ok, ack)
+	}
+
+	// Host locks room -> moderation.room_locked broadcast with store version 10
+	_ = hostClient.emitCommand(contracts.CmdModerationLockRoom, map[string]any{"requestId": "good-lock", "roomId": roomID, "isLocked": true})
+	if ack, ok := hostClient.waitForAck("good-lock", time.Second); !ok || !ack.Ok {
+		t.Fatalf("expected host lock ok=true, got ok=%v ack=%+v", ok, ack)
+	}
+	if evLock, ok := targetClient.waitForEvent(contracts.EventModerationRoomLocked, time.Second); !ok {
+		t.Fatalf("expected moderation.room_locked on target")
+	} else {
+		env := assertValidEnvelope(t, evLock.Payload, contracts.EventModerationRoomLocked)
+		if env.Version != 10 {
+			t.Fatalf("expected lock version=10, got %d", env.Version)
+		}
+	}
+
+	// Host kicks target -> target gets moderation.participant_kicked, host gets room.member_left with version 11
+	_ = hostClient.emitCommand(contracts.CmdModerationKickParticipant, map[string]any{
+		"requestId":    "good-kick",
+		"roomId":       roomID,
+		"targetUserId": "mod-target",
+		"reason":       "policy violation",
+	})
+	if ack, ok := hostClient.waitForAck("good-kick", time.Second); !ok || !ack.Ok {
+		t.Fatalf("expected host kick ok=true, got ok=%v ack=%+v", ok, ack)
+	}
+	if evKicked, ok := targetClient.waitForEvent(contracts.EventModerationParticipantKicked, time.Second); !ok {
+		t.Fatalf("expected moderation.participant_kicked on target")
+	} else {
+		env := assertValidEnvelope(t, evKicked.Payload, contracts.EventModerationParticipantKicked)
+		if env.Version != 11 {
+			t.Fatalf("expected kick version=11, got %d", env.Version)
+		}
+	}
+	if evLeft, ok := hostClient.waitForEvent(contracts.EventRoomMemberLeft, time.Second); !ok {
+		t.Fatalf("expected room.member_left on host after kick")
+	} else {
+		env := assertValidEnvelope(t, evLeft.Payload, contracts.EventRoomMemberLeft)
+		if env.Version != 11 {
+			t.Fatalf("expected member_left version=11, got %d", env.Version)
+		}
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.lockCalls) != 2 || !store.lockCalls[0] || !store.lockCalls[1] {
+		t.Fatalf("unexpected lockCalls (expected non-host rejected attempt + host accepted attempt): %v", store.lockCalls)
+	}
+	if len(store.kickCalls) != 1 || store.kickCalls[0] != roomID+":mod-host->mod-target" {
+		t.Fatalf("unexpected kickCalls: %v", store.kickCalls)
+	}
+}
