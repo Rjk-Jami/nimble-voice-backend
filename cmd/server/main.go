@@ -14,8 +14,10 @@ import (
 	"nimble-voice-backend/db"
 	_ "nimble-voice-backend/docs"
 	"nimble-voice-backend/module"
+	"nimble-voice-backend/module/v1/room"
 	"nimble-voice-backend/pkg/logger"
 	"nimble-voice-backend/server"
+	"nimble-voice-backend/utils/fileutil"
 	"nimble-voice-backend/utils/jwt"
 )
 
@@ -36,6 +38,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Config load error: %v", err)
 	}
+	fileutil.SetMaxFileSizeMB(cfg.MaxFileSizeMB)
 
 	// 2. Initialize Zap Logger
 	appLogger, err := logger.InitLogger(cfg.Environment)
@@ -54,9 +57,19 @@ func main() {
 	}
 
 	// 5. Initialize Pure Go Socket.IO v4 Server (gsocketio)
-	sockServer, err := server.NewSocketServer()
+	sockServer, err := server.NewSocketServerWithOrigins(cfg.CORSAllowedOrigins)
 	if err != nil {
 		log.Fatalf("Socket server init error: %v", err)
+	}
+	if database != nil {
+		roomLifecycle := room.NewLifecycleStore(database, sockServer)
+		if closedRows, endedRooms, recErr := roomLifecycle.RunStartupCrashRecovery(); recErr != nil {
+			log.Fatalf("Startup crash recovery error: %v", recErr)
+		} else if closedRows > 0 || endedRooms > 0 {
+			log.Printf("Startup crash recovery: closed %d orphaned participants, ended %d stale rooms", closedRows, endedRooms)
+		}
+		sockServer.SetRoomAuthorizer(room.NewAuthorizer(database))
+		sockServer.SetRoomLifecycleStore(roomLifecycle)
 	}
 	defer sockServer.Close()
 

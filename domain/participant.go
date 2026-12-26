@@ -11,7 +11,7 @@ type RoomParticipant struct {
 	ID         string     `gorm:"column:id;primaryKey" json:"id"`
 	RoomID     string     `gorm:"column:room_id;not null;index" json:"room_id"`
 	UserID     string     `gorm:"column:user_id;not null;index" json:"user_id"`
-	Role       string     `gorm:"column:role;default:'listener';type:varchar(20)" json:"role"` // host, speaker, listener
+	Role       string     `gorm:"column:role;default:'listener';type:varchar(20)" json:"role"`
 	IsHost     bool       `gorm:"column:is_host;default:false" json:"is_host"`
 	IsSpeaking bool       `gorm:"column:is_speaking;default:false" json:"is_speaking"`
 	IsMuted    bool       `gorm:"column:is_muted;default:false" json:"is_muted"`
@@ -20,7 +20,7 @@ type RoomParticipant struct {
 	JoinedAt   time.Time  `gorm:"column:joined_at;autoCreateTime" json:"joined_at"`
 	LeftAt     *time.Time `gorm:"column:left_at" json:"left_at,omitempty"`
 
-	User       User       `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"user"`
+	User User `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"user"`
 }
 
 func (RoomParticipant) TableName() string {
