@@ -145,53 +145,65 @@ func LoadConfigFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		cfg.PresencePongTimeout = pongTimeout
 	}
 
-	dbHost, err := parseStringWithDefault(lookup, "DB_HOST", "localhost")
-	if err != nil {
-		errs = append(errs, err)
+	rawDatabaseURL, hasDatabaseURL := lookup("DATABASE_URL")
+	if hasDatabaseURL && strings.TrimSpace(rawDatabaseURL) != "" {
+		if err := applyDatabaseURL(cfg, rawDatabaseURL); err != nil {
+			errs = append(errs, err)
+		}
+		if tz, err := parseStringWithDefault(lookup, "DB_TIMEZONE", "Asia/Dhaka"); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBTimezone = tz
+		}
 	} else {
-		cfg.DBHost = dbHost
-	}
+		dbHost, err := parseStringWithDefault(lookup, "DB_HOST", "localhost")
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBHost = dbHost
+		}
 
-	dbPortInt, err := parseIntRange(lookup, "DB_PORT", 5432, 1, 65535)
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		cfg.DBPort = strconv.Itoa(dbPortInt)
-	}
+		dbPortInt, err := parseIntRange(lookup, "DB_PORT", 5432, 1, 65535)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBPort = strconv.Itoa(dbPortInt)
+		}
 
-	dbUser, err := parseStringWithDefault(lookup, "DB_USER", "postgres")
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		cfg.DBUser = dbUser
-	}
+		dbUser, err := parseStringWithDefault(lookup, "DB_USER", "postgres")
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBUser = dbUser
+		}
 
-	dbPassword, err := parseRequiredSecret(lookup, "DB_PASSWORD", disallowedDBPasswords, 1)
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		cfg.DBPassword = dbPassword
-	}
+		dbPassword, err := parseRequiredSecret(lookup, "DB_PASSWORD", disallowedDBPasswords, 1)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBPassword = dbPassword
+		}
 
-	dbName, err := parseStringWithDefault(lookup, "DB_NAME", "nimbleVoice")
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		cfg.DBName = dbName
-	}
+		dbName, err := parseStringWithDefault(lookup, "DB_NAME", "nimbleVoice")
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBName = dbName
+		}
 
-	dbSSLMode, err := parseStringWithDefault(lookup, "DB_SSLMODE", "disable")
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		cfg.DBSSLMode = dbSSLMode
-	}
+		dbSSLMode, err := parseStringWithDefault(lookup, "DB_SSLMODE", "disable")
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBSSLMode = dbSSLMode
+		}
 
-	dbTimezone, err := parseStringWithDefault(lookup, "DB_TIMEZONE", "Asia/Dhaka")
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		cfg.DBTimezone = dbTimezone
+		dbTimezone, err := parseStringWithDefault(lookup, "DB_TIMEZONE", "Asia/Dhaka")
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.DBTimezone = dbTimezone
+		}
 	}
 
 	dbMaxOpen, err := parseIntMin(lookup, "DB_MAX_OPEN_CONNS", 25, 1)
@@ -607,6 +619,63 @@ func parseICEURLList(lookup func(string) (string, bool), key, fallback string, r
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+func applyDatabaseURL(cfg *Config, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("DATABASE_URL has invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "postgres" && scheme != "postgresql" {
+		return fmt.Errorf("DATABASE_URL must use postgres:// or postgresql:// scheme")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("DATABASE_URL must include a host")
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		port = "5432"
+	} else {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("DATABASE_URL has invalid port %q", port)
+		}
+	}
+	if u.User == nil {
+		return errors.New("DATABASE_URL must include username and password")
+	}
+	user := strings.TrimSpace(u.User.Username())
+	password, hasPass := u.User.Password()
+	password = strings.TrimSpace(password)
+	if user == "" || !hasPass || password == "" {
+		return errors.New("DATABASE_URL must include non-empty username and password")
+	}
+	if _, banned := disallowedDBPasswords[strings.ToLower(password)]; banned {
+		return errors.New("DATABASE_URL uses a known insecure placeholder password")
+	}
+	dbName := strings.TrimPrefix(strings.TrimSpace(u.Path), "/")
+	if dbName == "" {
+		return errors.New("DATABASE_URL must include a database name in the path")
+	}
+	sslMode := strings.TrimSpace(u.Query().Get("sslmode"))
+	if sslMode == "" {
+		if host == "localhost" || host == "127.0.0.1" {
+			sslMode = "disable"
+		} else {
+			sslMode = "require"
+		}
+	}
+
+	cfg.DBHost = host
+	cfg.DBPort = port
+	cfg.DBUser = user
+	cfg.DBPassword = password
+	cfg.DBName = dbName
+	cfg.DBSSLMode = sslMode
+	return nil
 }
 
 func parseRedisURL(lookup func(string) (string, bool), required bool) (string, error) {
