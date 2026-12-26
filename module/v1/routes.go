@@ -17,8 +17,8 @@ import (
 )
 
 func RegisterV1Routes(router *gin.RouterGroup, cfg *config.Config, db *gorm.DB, sockServer ...*server.SocketServer) {
-	// Auth: /auth/guest, /auth/session, /auth/profile, /auth/register, /auth/login
-	auth.AuthModule(router.Group("/auth"), db)
+	// Auth: /auth/guest, /auth/session, /auth/profile, /auth/register, /auth/login, /auth/google, /auth/refresh, /auth/logout
+	auth.AuthModule(router.Group("/auth"), db, cfg)
 
 	// Broadcaster for realtime lobby/room/chat events (avoid typed-nil contracts.RoomBroadcaster trap)
 	var broadcasters []contracts.RoomBroadcaster

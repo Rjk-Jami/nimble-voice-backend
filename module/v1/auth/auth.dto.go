@@ -19,9 +19,15 @@ type LoginDto struct {
 	Password string `json:"password" binding:"required" example:"secret123"`
 }
 
+type GoogleAuthDto struct {
+	Credential string `json:"credential" binding:"required"`
+}
+
 type AuthResponse struct {
-	Token string      `json:"token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
-	User  interface{} `json:"user"`
+	Token        string      `json:"token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
+	User         interface{} `json:"user"`
+	RefreshToken string      `json:"-"` // Never serialized in JSON; sent only as HttpOnly cookie
+	SessionID    string      `json:"-"`
 }
 
 type SessionResponse struct {

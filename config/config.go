@@ -33,6 +33,7 @@ type Config struct {
 	DBMaxOpenConns             int
 	DBMaxIdleConns             int
 	JWTSecret                  string
+	GoogleClientID             string
 	UploadDir                  string
 	MaxFileSizeMB              int64
 	WebRTCSTUNURLs             []string
@@ -219,6 +220,10 @@ func LoadConfigFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		errs = append(errs, err)
 	} else {
 		cfg.JWTSecret = jwtSecret
+	}
+
+	if rawGoogleClientID, ok := lookup("GOOGLE_CLIENT_ID"); ok {
+		cfg.GoogleClientID = strings.TrimSpace(rawGoogleClientID)
 	}
 
 	uploadDir, err := parseStringWithDefault(lookup, "UPLOAD_DIR", "./uploads")

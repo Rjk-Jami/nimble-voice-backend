@@ -72,6 +72,10 @@ func ConnectPostgres(cfg *config.Config) (*gorm.DB, error) {
 	// Auto migration across all domain models
 	if err := db.AutoMigrate(
 		&domain.User{},
+		&domain.AuthIdentity{},
+		&domain.AuthSession{},
+		&domain.AuthRefreshToken{},
+		&domain.AuthChallenge{},
 		&domain.Room{},
 		&domain.RoomParticipant{},
 		&domain.ChatMessage{},

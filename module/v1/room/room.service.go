@@ -623,6 +623,16 @@ func (s *RoomService) JoinRoom(roomID, userID string, dto *JoinRoomDto) httpx.AP
 	})
 }
 
+func isEffectiveHost(room *domain.Room, userID string) bool {
+	if room == nil || strings.TrimSpace(userID) == "" {
+		return false
+	}
+	if room.HostID == userID {
+		return true
+	}
+	return room.CurrentHostID != "" && room.CurrentHostID == userID
+}
+
 func (s *RoomService) leaveParticipantTx(tx *gorm.DB, roomID, userID, reason, requireHostActor string) (contracts.LeaveRoomResult, error) {
 	var res contracts.LeaveRoomResult
 
@@ -636,7 +646,7 @@ func (s *RoomService) leaveParticipantTx(tx *gorm.DB, roomID, userID, reason, re
 		return res, err
 	}
 
-	if requireHostActor != "" && room.HostID != requireHostActor {
+	if requireHostActor != "" && !isEffectiveHost(&room, requireHostActor) {
 		return res, errForbiddenHost
 	}
 
@@ -786,11 +796,14 @@ func (s *RoomService) TransferHost(roomID, actorUserID, newHostID string) (int64
 			return err
 		}
 
-		prevHostID = room.HostID
+		prevHostID = room.CurrentHostID
+		if prevHostID == "" {
+			prevHostID = room.HostID
+		}
 		nextVer = room.Version + 1
 
 		if err := tx.Model(&domain.RoomParticipant{}).
-			Where("room_id = ? AND user_id = ? AND left_at IS NULL", roomID, prevHostID).
+			Where("room_id = ? AND is_host = ? AND left_at IS NULL", roomID, true).
 			Update("is_host", false).Error; err != nil {
 			return err
 		}
@@ -798,8 +811,9 @@ func (s *RoomService) TransferHost(roomID, actorUserID, newHostID string) (int64
 			return err
 		}
 		return tx.Model(&room).Updates(map[string]interface{}{
-			"host_id": newHostID,
-			"version": nextVer,
+			"host_id":         newHostID,
+			"current_host_id": newHostID,
+			"version":         nextVer,
 		}).Error
 	})
 	return nextVer, prevHostID, err
@@ -823,7 +837,7 @@ func (s *RoomService) SetRoomLocked(roomID, actorUserID string, isLocked bool) (
 			return err
 		}
 
-		if room.HostID != actorUserID {
+		if !isEffectiveHost(&room, actorUserID) {
 			return errForbiddenHost
 		}
 
@@ -939,13 +953,13 @@ func (a *Authorizer) IsRoomHost(roomID, userID string) (bool, error) {
 		return false, nil
 	}
 	var room domain.Room
-	if err := a.db.Select("host_id").Where("id = ?", roomID).First(&room).Error; err != nil {
+	if err := a.db.Select("host_id, current_host_id").Where("id = ?", roomID).First(&room).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, nil
 		}
 		return false, err
 	}
-	return room.HostID == userID, nil
+	return isEffectiveHost(&room, userID), nil
 }
 
 func (a *Authorizer) IsRoomMember(roomID, userID string) (bool, error) {
