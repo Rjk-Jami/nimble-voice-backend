@@ -1,28 +1,36 @@
-# Nimble Voice Backend
+# NimbleVoice Backend
 
-An enterprise-grade, modular real-time backend in Go for audio rooms, WebRTC voice signaling, and language practice platforms. Built with **Gin**, **GORM**, **PostgreSQL**, **Socket.IO v4**, **Uber Zap**, and **JWT Authentication**.
+A modular real-time Go backend for voice rooms, WebRTC mesh signaling, chat, and language practice. Built with **Gin**, **GORM**, **PostgreSQL**, **Socket.IO v4 (`gsocketio`)**, **Uber Zap**, **Google ID Token Verification**, and **JWT + Rotating Refresh Sessions**.
 
 ---
 
 ## 🚀 Features
 
-- **Modular Architecture**: Domain-driven design with modular packaging (`auth`, `room`, `chat`, `user`, `topic`, `stats`).
-- **Real-Time Signaling**: Pure Go Socket.IO v4 (`gsocketio`) mounted at `/socket.io/` for WebRTC mesh signaling, voice room events, and live backchannel chat.
-- **Authentication & Security**:
-  - Guest one-click access and JWT user registration/login.
-  - Role-based route protection middleware.
-  - Password hashing with Bcrypt.
-  - In-memory rate limiting via **Tollbooth**.
-  - Configurable CORS policies.
+- **Feature-Based Modular Monolith**: NestJS-style Go modules (`auth`, `room`, `chat`, `user`, `topic`, `stats`, `webrtc`) with typed real-time contracts in `internal/contracts/`.
+- **Real-Time Signaling & Lobby Sync**: Pure Go Socket.IO v4 (`gsocketio`) mounted at `/socket.io/` for:
+  - Live lobby events (`lobby.room_created`, `lobby.room_updated`, `lobby.room_deleted`)
+  - WebRTC mesh signaling (`webrtc.offer`, `webrtc.answer`, `webrtc.ice_candidate`)
+  - Multi-user concurrent screen sharing (`screen_share.start`, `screen_share.stop`, `screen_share.policy`)
+  - Voice state (`voice.mute`, `voice.speaking`) and moderation (`moderation.lock_room`, `moderation.kick_participant`, `moderation.mute_participant`)
+  - Live presence counters
+- **Authentication & Sessions**:
+  - Guest one-click entry, Email/Password register & login, and **Google Sign-In** (`POST /api/v1/auth/google` via `google.golang.org/api/idtoken`).
+  - Short-lived (15 min) HS256 access JWTs bound to `sub` and `sid`.
+  - Durable PostgreSQL sessions (`auth_sessions`, `auth_refresh_tokens`, `auth_identities`, `auth_challenges`) with rotating SHA-256 hashed refresh tokens in `HttpOnly`, `SameSite=Lax` (`__Host-nimble_refresh` + `Secure` in production) cookies and reuse detection.
+  - Endpoints: `/guest`, `/register`, `/login`, `/google`, `/refresh`, `/session`, `/profile`, `/logout`, `/logout-all`.
+  - Password hashing with Bcrypt, rate limiting via **Tollbooth**, and strict CORS origin allowlisting.
+- **Voice Room Lifecycle & Host Reservation**:
+  - `host_id` stays reserved as the **Original Host**; `current_host_id` tracks the active **Acting Host** when the original host leaves.
+  - Original host can always re-enter a locked room and automatically reclaims host power.
+  - Acting Host can lock/unlock, kick, mute, and manage screen-share policy; Update/Delete/Transfer remain Original Host-only.
 - **Persistence & ORM**:
-  - **GORM** with PostgreSQL driver.
-  - Automatic database schema migrations.
+  - **GORM** with PostgreSQL driver and `AutoMigrate`.
   - Collision-resistant **CUID** primary keys.
-  - Optional MS SQL Server connector for enterprise ERP integrations.
-- **Media & Avatar Uploads**: Secure multipart file uploader with MIME type verification and static delivery under `/uploads`.
-- **API Documentation**: Automated Swagger (OpenAPI 2.0) UI with persisted Bearer authentication at `/swagger/index.html`.
-- **Structured Logging**: High-performance Uber **Zap** logger with **Lumberjack** log file rotation.
-- **Graceful Shutdown**: Zero-downtime connection draining on SIGINT/SIGTERM.
+- **WebRTC ICE / Optional Coturn**: Dynamic ICE server endpoint (`GET /api/v1/webrtc/ice-servers`) supporting STUN and optional time-limited TURN credentials.
+- **Media & Avatar Uploads**: Validated multipart file uploader with static serving under `/uploads`.
+- **API Documentation**: Swagger (OpenAPI) UI with persisted Bearer auth at `/swagger/index.html` (gated by `SWAGGER_ENABLED`).
+- **Structured Logging**: Uber **Zap** with **Lumberjack** log rotation.
+- **Graceful Shutdown**: Connection draining on `SIGINT`/`SIGTERM`.
 
 ---
 
@@ -34,50 +42,64 @@ nimble-voice-backend/
 │   └── server/
 │       └── main.go               # Application entry point & lifecycle
 ├── config/
-│   └── config.go                 # Environment configuration loader
+│   ├── config.go                 # Environment configuration loader & validation
+│   └── config_test.go
 ├── db/
-│   ├── db.go                     # PostgreSQL connection & auto-migrations
-│   └── sqlserver.go              # Optional MS SQL Server connector
-├── docs/                         # Generated Swagger / OpenAPI documentation
+│   ├── db.go                     # PostgreSQL connection & AutoMigrate
+│   └── db_test.go
+├── docs/                         # Generated Swagger / OpenAPI docs
 │   ├── docs.go
 │   ├── swagger.json
 │   └── swagger.yaml
-├── domain/                       # Core database entities & GORM models
-│   ├── base_model.go             # CUID primary key & timestamp base
+├── domain/                       # GORM entities
+│   ├── auth.go                   # AuthIdentity, AuthSession, AuthRefreshToken, AuthChallenge
 │   ├── chat_message.go           # Room chat message entity
 │   ├── participant.go            # Room participant tracking
-│   ├── room.go                   # Audio room entity
+│   ├── room.go                   # Audio room entity (host_id + current_host_id)
 │   ├── topic_prompt.go           # Conversation practice topics
 │   └── user.go                   # User entity with bcrypt hashing
+├── internal/
+│   └── contracts/                # Canonical Socket.IO event names, DTOs, envelopes & interfaces
+│       ├── contracts_test.go
+│       ├── dto.go
+│       ├── envelope.go
+│       ├── events.go
+│       └── interfaces.go
 ├── middleware/
 │   ├── auth.go                   # JWT verification & claims injector
 │   ├── logger.go                 # Zap HTTP request logging
 │   └── rate_limiter.go           # Tollbooth rate-limiting middleware
 ├── module/
-│   ├── router.go                 # Central router, CORS, Swagger & Socket.IO mount
+│   ├── router.go                 # Gin engine, CORS, Swagger & Socket.IO mount
+│   ├── router_test.go
 │   └── v1/
-│       ├── routes.go             # API v1 sub-module aggregator
-│       ├── auth/                 # Guest & user authentication endpoints
+│       ├── routes.go             # API v1 module aggregator (also aliased at /api)
+│       ├── auth/                 # Guest, Email, Google Sign-In, refresh & logout
 │       ├── chat/                 # Room backchannel messaging
-│       ├── room/                 # Voice room lifecycle (create, join, leave)
-│       ├── socket/               # Socket.IO event handlers & signaling
-│       ├── stats/                # Real-time network & active user metrics
+│       ├── room/                 # Voice room lifecycle (CRUD, join, leave, host reclaim)
+│       ├── stats/                # Real-time network & online counters
 │       ├── topic/                # Conversation starters & practice topics
-│       └── user/                 # Profile, portfolio, and avatar upload
+│       ├── user/                 # Profile, portfolio & avatar upload
+│       └── webrtc/               # Dynamic STUN/TURN ICE server configuration
 ├── pkg/
 │   ├── cron/                     # Background job scheduler
 │   └── logger/                   # Zap logger initialization & rotation
 ├── server/
-│   └── socket.go                 # Socket.IO v4 engine & Gin bridge
+│   ├── presence.go               # WebSocket presence handler
+│   ├── presence_store.go         # In-memory presence tracking
+│   ├── presence_store_test.go
+│   ├── socket.go                 # Socket.IO v4 engine, signaling & moderation
+│   ├── socket_test.go
+│   └── test_main_test.go
 ├── utils/
 │   ├── fileutil/                 # Upload validation & file handling
-│   ├── httpx/                    # Standardized JSON response helpers
-│   └── jwt/                      # JWT generation & token parsing
+│   ├── httpx/                    # Standardized JSON response & validation helpers
+│   └── jwt/                      # HS256 access token generation & validation
 ├── uploads/                      # Uploaded files (avatars, attachments)
-├── tmp/                          # Temporary build files (ignored by Git)
+├── tmp/                          # Air live-reload build output (ignored by Git)
 ├── .air.toml                     # Air live-reload configuration
 ├── .env.example                  # Environment variable template
-├── go.mod                        # Go module dependencies
+├── go.mod / go.sum
 └── README.md
 ```
 
@@ -85,245 +107,67 @@ nimble-voice-backend/
 
 ## 🛠️ Prerequisites
 
-- **Go**: Version 1.23 or newer (tested on Go 1.26+)
-- **PostgreSQL**: Version 14 or newer
+- **Go**: 1.26+ (1.23+ compatible)
+- **PostgreSQL**: 14+
 - **Git**
 
 ---
 
 ## ⚙️ Environment Configuration
 
-1. Copy the example environment file:
-
-   **Linux / macOS / Git Bash:**
-   ```bash
-   cp .env.example .env
-   ```
+1. Copy the template:
 
    **Windows PowerShell:**
    ```powershell
    Copy-Item .env.example .env
    ```
 
-2. Open `.env` and configure your credentials:
+   **Linux / macOS / Git Bash:**
+   ```bash
+   cp .env.example .env
+   ```
 
-```env
-PORT=8080
-APP_ENV=development
-APP_URL=http://localhost:8080
-
-# PostgreSQL Configuration
-DB_HOST=localhost
-DB_PORT=5432
-DB_USER=postgres
-DB_PASSWORD=your_postgres_password
-DB_NAME=enterprise_db
-DB_SSLMODE=disable
-DB_TIMEZONE=Asia/Dhaka
-
-# JWT Authentication
-JWT_SECRET=enterprise_super_secret_jwt_key_2026
-
-# Uploads Configuration
-UPLOAD_DIR=./uploads
-MAX_FILE_SIZE_MB=5
-```
+2. Update `.env` with your local values (never commit `.env`):
+   - `DB_PASSWORD` — required (no hardcoded fallback).
+   - `JWT_SECRET` — required (`>= 32` random chars in production, e.g. `openssl rand -hex 32`).
+   - `GOOGLE_CLIENT_ID` — OAuth 2.0 Web Client ID for `POST /api/v1/auth/google` (no client secret needed).
+   - `CORS_ALLOWED_ORIGINS` — exact frontend origins (e.g. `http://localhost:3000`).
+   - `WEBRTC_STUN_URLS` / `TURN_ENABLED` — optional Coturn config for WebRTC relay.
 
 ---
 
 ## ⚡ Development with Air (Live-Reload)
 
-[Air](https://github.com/air-verse/air) provides fast live-reloading for Go applications during development.
-
-### 1. Install Air
-
-Install the latest version of Air using Go:
-
 ```bash
 go install github.com/air-verse/air@latest
-```
-
-> **Note**: Ensure that your Go binary path (`$GOPATH/bin` or `%USERPROFILE%\go\bin`) is added to your system `PATH` environment variable.
->
-> You can verify the installation with:
-> ```bash
-> air -v
-> ```
-
-### 2. Run with Air
-
-From the project root directory, run:
-
-```bash
 air
 ```
 
-Air will automatically read [.air.toml](file:///d:/comeBack/2026/voicerooms/nimble-voice-backend/.air.toml), watch for changes in `.go`, `.env`, and template files, rebuild the binary into `./tmp`, and restart the server automatically.
-
-#### Platform-Specific Notes for `.air.toml`:
-The project includes a ready-to-use `.air.toml`.
-- **Windows**: The default `.air.toml` uses `cmd = "go build -o .\\tmp\\main.exe .\\cmd\\server"` and `bin = ".\\tmp\\main.exe"`.
-- **Linux / macOS**: If running on Unix-like environments, ensure the build section uses forward slashes:
-  ```toml
-  [build]
-    cmd = "go build -o ./tmp/main ./cmd/server"
-    bin = "./tmp/main"
-    entrypoint = "./tmp/main"
-  ```
+Air reads [.air.toml](file:///d:/comeBack/2026/voicerooms/nimble-voice-backend/.air.toml), rebuilds `./cmd/server` into `./tmp/main.exe` (Windows) or `./tmp/main` (Linux/macOS), and restarts automatically on changes.
 
 ---
 
-## 🏗️ Build & Production Deployment
+## 🏗️ Build, Run & Test
 
-### 1. Standard Local Run (Without Air)
-
-To run the backend directly without hot-reloading:
-
-```bash
-go run cmd/server/main.go
-```
-
-### 2. Build Executable Binary
-
-#### For Windows:
 ```powershell
-# Standard build
+# Run directly without Air
+go run ./cmd/server
+
+# Build binary (Windows)
 go build -o bin/server.exe ./cmd/server
 
-# Optimized production build (smaller binary, stripped debug symbols)
-go build -ldflags="-s -w" -o bin/server.exe ./cmd/server
-```
-
-Run the built binary:
-```powershell
-.\bin\server.exe
-```
-
-#### For Linux / macOS:
-```bash
-# Standard build
-go build -o bin/server ./cmd/server
-
 # Optimized production build
-go build -ldflags="-s -w" -o bin/server ./cmd/server
+go build -ldflags="-s -w" -o bin/server.exe ./cmd/server
+
+# Build check
+go build ./...
+
+# Run unit tests
+go test ./config/... ./db/... ./internal/contracts/... ./module/... ./server/... ./utils/...
 ```
 
-Run the built binary:
-```bash
-./bin/server
-```
-
----
-
-## 📖 API Documentation (Swagger)
-
-Interactive Swagger API docs are embedded and accessible once the server is running:
-
-- **Swagger UI**: [http://localhost:8080/swagger/index.html](http://localhost:8080/swagger/index.html)
-- **JSON Specification**: [http://localhost:8080/swagger/doc.json](http://localhost:8080/swagger/doc.json)
-
-### Regenerating Swagger Documentation
-If you modify route annotations or DTOs:
-
-1. Install Swag CLI:
-   ```bash
-   go install github.com/swaggo/swag/cmd/swag@latest
-   ```
-
-2. Regenerate docs:
-   ```bash
-   swag init -g cmd/server/main.go -o ./docs
-   ```
-
----
-
-## 🌐 API Endpoints Reference
-
-Base Path: `/api/v1` (also aliased under `/api`)
-
-### Health
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `GET` | `/health` | Health check endpoint | Public |
-
-### Authentication (`/auth`)
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `POST` | `/api/v1/auth/guest` | Create instant guest session | Public |
-| `POST` | `/api/v1/auth/register` | Register new user account | Public |
-| `POST` | `/api/v1/auth/login` | Authenticate and obtain JWT | Public |
-| `GET` | `/api/v1/auth/session` | Get active session info | Bearer JWT |
-| `GET` | `/api/v1/auth/profile` | Get authenticated user profile | Bearer JWT |
-
-### Voice Rooms (`/rooms`)
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `GET` | `/api/v1/rooms` | List active voice rooms | Public |
-| `POST` | `/api/v1/rooms` | Create a new voice room | Bearer JWT |
-| `GET` | `/api/v1/rooms/:roomId` | Get voice room details | Public |
-| `POST` | `/api/v1/rooms/:roomId/join` | Join a voice room | Bearer JWT |
-| `POST` | `/api/v1/rooms/:roomId/leave` | Leave a voice room | Bearer JWT |
-
-### Room Chat Backchannel (`/rooms/:roomId/messages`)
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `GET` | `/api/v1/rooms/:roomId/messages` | Get room message history | Bearer JWT |
-| `POST` | `/api/v1/rooms/:roomId/messages` | Send a chat message | Bearer JWT |
-
-### Users & Portfolio (`/users`)
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `GET` | `/api/v1/users/:userId` | Get user profile by ID | Public |
-| `GET` | `/api/v1/users/portfolio` | Get user speech portfolio | Bearer JWT |
-| `GET` | `/api/v1/users/stats` | Get user learning stats | Bearer JWT |
-| `POST` | `/api/v1/users/upload-avatar` | Upload avatar image (`multipart/form-data`) | Bearer JWT |
-
-### Practice Topics & Prompts (`/topics`)
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `GET` | `/api/v1/topics/prompts` | Get practice conversation prompts | Public |
-
-### Network & Real-Time Stats (`/stats`)
-| Method | Endpoint | Description | Auth |
-|---|---|---|---|
-| `GET` | `/api/v1/stats/network` | Get active room & peer network metrics | Public |
-
-### Static File Access
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/uploads/avatars/:filename` | Access uploaded user avatars |
-
----
-
-## 🔌 Socket.IO Real-Time Voice & Signaling
-
-Socket.IO v4 is mounted at `/socket.io/`.
-
-### Core Real-Time Events:
-- **`join-room`**: Join a voice room with participant metadata.
-- **`leave-room`**: Disconnect from the current voice room.
-- **`offer` / `answer`**: WebRTC SDP signaling exchange between room peers.
-- **`ice-candidate`**: WebRTC ICE candidates exchange.
-- **`mute-state-changed`**: Broadcast microphone mute/unmute status.
-- **`chat-message`**: Real-time backchannel chat message broadcast.
-
----
-
-## 📜 License
-
-This project is proprietary and confidential. All rights reserved.
-
-
-## Native WebSocket Online Learner Presence
-
-The unique online learner counter is served independently from Socket.IO at `GET /ws/presence`. The endpoint authenticates the existing JWT from the `nimble_presence` HttpOnly cookie, verifies the browser `Origin` against `FRONTEND_ORIGINS`, and keeps active learner connections in process memory. It performs no database reads or writes for presence. Multiple tabs for one JWT identity count as one learner.
-
-The version 1 protocol uses JSON text frames:
-
-- Client sync: `{"version":1,"type":"presence:sync"}`
-- Initial server snapshot: `{"version":1,"type":"presence:sync","data":{"onlineLearners":125}}`
-- Count change: `{"version":1,"type":"presence:count","data":{"onlineLearners":126}}`
-
-Successful guest, registration, and login responses set the scoped HttpOnly cookie. `POST /api/auth/logout` clears it. Configure `FRONTEND_ORIGINS` as a comma-separated exact origin allowlist, plus `PRESENCE_PING_INTERVAL` and `PRESENCE_PONG_TIMEOUT` as Go durations. For local development use `http://localhost:3000`; in production use the exact HTTPS frontend origin and proxy `/ws/presence` with WebSocket upgrade support. The browser endpoint must use WSS in production. When TLS terminates at a reverse proxy, forward `X-Forwarded-Proto: https` so auth cookies receive `Secure` and `SameSite=None` attributes.
-
-Presence is accurate within one running Go process and resets on restart. Multi-instance deployments require shared presence state and cross-instance broadcast coordination; the current in-memory store does not claim distributed accuracy.
+### API Base Paths & Docs
+- REST API: `http://localhost:8080/api/v1` (also aliased at `/api`)
+- Socket.IO v4: `http://localhost:8080/socket.io/`
+- Health check: `GET http://localhost:8080/health`
+- Swagger UI: `http://localhost:8080/swagger/index.html` (when `SWAGGER_ENABLED=true`)

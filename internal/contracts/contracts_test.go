@@ -12,8 +12,8 @@ import (
 
 func TestCanonicalServerEvents(t *testing.T) {
 	events := contracts.CanonicalServerEvents()
-	if len(events) != 22 {
-		t.Fatalf("len(CanonicalServerEvents()) = %d, want 22", len(events))
+	if len(events) != 23 {
+		t.Fatalf("len(CanonicalServerEvents()) = %d, want 23", len(events))
 	}
 
 	seen := make(map[string]struct{}, len(events))
